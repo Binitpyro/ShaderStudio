@@ -124,6 +124,9 @@ describe("desktop/tauriBridge", () => {
       expect(dir("img-src")).toMatch(/blob:.*data:|data:.*blob:/)
       expect(dir("connect-src")).toContain("ws://localhost:*")
       expect(dir("connect-src")).toContain("http://localhost:*")
+      // Any HTTPS host for network calls, so custom AI endpoints work in the desktop build; scripts stay 'self'-only.
+      expect(dir("connect-src").split(/\s+/)).toContain("https:")
+      expect(dir("script-src")).not.toContain("https:")
       expect(dir("object-src")).toContain("'none'")
     })
 

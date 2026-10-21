@@ -445,12 +445,16 @@ export function createBridgeServer(options = {}) {
       }
 
       if (!isAllowedAiUrl(targetUrl)) {
+        let error = "Forbidden: targetUrl domain is not in the allowed AI provider list."
+        try {
+          const t = new URL(targetUrl)
+          if (LOCAL_AI_HOSTS.has(t.hostname)) {
+            const port = t.port || (t.protocol === "https:" ? "443" : "80")
+            error = `The bridge blocks local port ${port}. Restart it with SHADER_STUDIO_PROXY_LOCAL_PORTS=${port}, or enable CORS on that server.`
+          }
+        } catch { /* invalid URL: keep the generic message */ }
         res.writeHead(403, { "Content-Type": "application/json" })
-        res.end(
-          JSON.stringify({
-            error: "Forbidden: targetUrl domain is not in the allowed AI provider list.",
-          })
-        )
+        res.end(JSON.stringify({ error }))
         return
       }
 

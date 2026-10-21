@@ -15,6 +15,7 @@ async function safeFetch(
     return await fetch(url, options)
   } catch (err) {
     if (allowProxy && (url.includes("localhost") || url.includes("127.0.0.1"))) {
+      let refusal: string | undefined
       try {
         const proxyResp = await fetch(BRIDGE_PROXY_URL, {
           method: "POST",
@@ -26,9 +27,12 @@ async function safeFetch(
           }),
         })
         if (proxyResp.ok) return proxyResp
+        // The bridge answered but refused (e.g. a blocked local port): its message says how to fix it.
+        refusal = ((await proxyResp.json().catch(() => null)) as { error?: string } | null)?.error
       } catch {
-        /* proxy failed, rethrow original */
+        /* bridge not running or unreachable: rethrow the original network error */
       }
+      if (refusal) throw new Error(refusal)
     }
     throw err
   }

@@ -215,6 +215,17 @@ Project save and open go through native file dialogs. Project paths must end in 
 
 ---
 
+## 🔑 Setting Up the In-App AI Copilot
+
+Open the **Copilot** tab in the left activity bar, then:
+1. Pick a provider: Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio or a custom OpenAI-compatible endpoint.
+2. Cloud providers: paste your key into **API key**. Keys stay in memory for the session only, unless you turn on **Remember keys on this device**, which stores them in this browser's local storage.
+3. Local providers (Ollama, LM Studio, custom): check the **Endpoint URL**. No key is needed.
+
+If a local server blocks browser requests (CORS), the app retries through the bridge (`npm run bridge`). The bridge only reaches local ports 11434, 1234 and 8080. For any other port, start it with `SHADER_STUDIO_PROXY_LOCAL_PORTS=<port>`, and the Copilot tells you so if it is blocked.
+
+---
+
 ## 🤖 Connecting External AI Agents via MCP
 
 To connect external AI coding tools (**Cursor**, **Claude Desktop**, or **Antigravity**) directly to Shader Studio, two processes are involved:
