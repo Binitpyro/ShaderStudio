@@ -185,6 +185,10 @@ npm run build:all
 
 `npm run build` runs only the TypeScript check and the Vite bundle (`tsc -b && vite build`). It does not rebuild the WebAssembly package.
 
+#### Double-click scripts (Windows)
+- `dev.bat` starts a dev session: installs dependencies on first run, runs `npm run dev` and opens the browser.
+- `build-exe.bat` builds `ShaderStudio.exe` (`npm run build:exe`) and shows it in Explorer. It needs Rust installed.
+
 #### 2. Standalone Windows Executable (.exe)
 `npm run build:exe` compiles `crates/shaderstudio_desktop` into a **single, portable, zero-dependency `ShaderStudio.exe`** that embeds all HTML, CSS, JavaScript, and WebAssembly assets in-memory. The executable is written to the repository root as `ShaderStudio.exe`:
 ```bash
