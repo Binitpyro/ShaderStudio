@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest"
-import { useTransportStore, formatTime } from "../transportStore"
+import { useTransportStore, formatTime, formatTimecode } from "../transportStore"
 import { renderCoordinator } from "@/core/renderCoordinator"
 
 describe("transportStore (Requirement R2)", () => {
@@ -11,6 +11,13 @@ describe("transportStore (Requirement R2)", () => {
       playbackSpeed: 1.0,
       duration: 300.0,
       resolutionScale: 1,
+      fps: 60,
+      currentFrame: 0,
+      totalFrames: 240,
+      loopStartFrame: 0,
+      loopEndFrame: 240,
+      isLooping: true,
+      isDrawerOpen: true,
     })
     renderCoordinator.resetTime()
     renderCoordinator.setPlaying(true)
@@ -185,6 +192,16 @@ describe("transportStore (Requirement R2)", () => {
 
     // Native scale on ultra-dense display (3.5 DPR capped to 2.0)
     expect(getEffectiveDpr(3.5)).toBe(2.0)
+
+    // Auto DRS scale
+    setResolutionScale("auto")
+    expect(useTransportStore.getState().resolutionScale).toBe("auto")
+    useTransportStore.getState().setAutoDpr(0.75)
+    expect(getEffectiveDpr(1.0)).toBe(0.75)
+    expect(getEffectiveDpr(2.0)).toBe(0.75)
+    useTransportStore.getState().setAutoDpr(1.5)
+    expect(getEffectiveDpr(1.0)).toBe(1.0) // capped by hostDpr
+    expect(getEffectiveDpr(2.0)).toBe(1.5)
   })
 
   it("formats time into digital MM:SS.ss display", () => {
@@ -231,5 +248,116 @@ describe("transportStore (Requirement R2)", () => {
     renderCoordinator.tick(1050) // 50ms: below the 100ms mirror threshold
     useTransportStore.getState().setIsPlaying(false)
     expect(useTransportStore.getState().playbackTime).toBeCloseTo(renderCoordinator.getPlaybackTime(), 6)
+  })
+
+  describe("Timeline & Frame Sync (Bottom Timeline Drawer)", () => {
+    it("initializes timeline drawer defaults correctly", () => {
+      const state = useTransportStore.getState()
+      expect(state.fps).toBe(60)
+      expect(state.currentFrame).toBe(0)
+      expect(state.totalFrames).toBe(240)
+      expect(state.loopStartFrame).toBe(0)
+      expect(state.loopEndFrame).toBe(240)
+      expect(state.isLooping).toBe(true)
+      expect(state.isDrawerOpen).toBe(true)
+    })
+
+    it("formats frame to SMPTE timecode (e.g. frame 72 -> 00:01:12)", () => {
+      expect(formatTimecode(0, 60)).toBe("00:00:00")
+      expect(formatTimecode(30, 60)).toBe("00:00:30")
+      expect(formatTimecode(60, 60)).toBe("00:01:00")
+      expect(formatTimecode(72, 60)).toBe("00:01:12")
+      expect(formatTimecode(1872, 60)).toBe("00:31:12")
+    })
+
+    it("formats timecode display with current frame", () => {
+      useTransportStore.getState().setCurrentFrame(72)
+      expect(useTransportStore.getState().getFormattedTimecode()).toBe("00:01:12 / frame 72")
+    })
+
+    it("syncs time when setting currentFrame (time = currentFrame / fps)", () => {
+      const { setCurrentFrame } = useTransportStore.getState()
+      setCurrentFrame(120)
+      const state = useTransportStore.getState()
+      expect(state.currentFrame).toBe(120)
+      expect(state.playbackTime).toBe(2.0)
+      expect(state.currentTime).toBe(2.0)
+      expect(renderCoordinator.getPlaybackTime()).toBe(2.0)
+    })
+
+    it("syncs currentFrame when seeking time (currentFrame = Math.round(time * fps))", () => {
+      const { seek } = useTransportStore.getState()
+      seek(1.5)
+      const state = useTransportStore.getState()
+      expect(state.playbackTime).toBe(1.5)
+      expect(state.currentFrame).toBe(90) // 1.5 * 60
+    })
+
+    it("steps frames forward and backward with stepFrame", () => {
+      const { stepFrame } = useTransportStore.getState()
+      expect(useTransportStore.getState().currentFrame).toBe(0)
+
+      stepFrame(1)
+      expect(useTransportStore.getState().currentFrame).toBe(1)
+      expect(useTransportStore.getState().playbackTime).toBeCloseTo(1 / 60, 4)
+
+      stepFrame(5)
+      expect(useTransportStore.getState().currentFrame).toBe(6)
+      expect(useTransportStore.getState().playbackTime).toBeCloseTo(6 / 60, 4)
+
+      stepFrame(-2)
+      expect(useTransportStore.getState().currentFrame).toBe(4)
+      expect(useTransportStore.getState().playbackTime).toBeCloseTo(4 / 60, 4)
+    })
+
+    it("wraps around loop boundaries on stepFrame when isLooping is true", () => {
+      const { stepFrame, setLoopStartFrame, setLoopEndFrame } = useTransportStore.getState()
+      setLoopStartFrame(10)
+      setLoopEndFrame(50)
+      useTransportStore.getState().setCurrentFrame(50)
+
+      // Step past loopEnd -> wraps to loopStart
+      stepFrame(1)
+      expect(useTransportStore.getState().currentFrame).toBe(10)
+
+      // Step before loopStart -> wraps to loopEnd
+      stepFrame(-1)
+      expect(useTransportStore.getState().currentFrame).toBe(50)
+    })
+
+    it("clamps to 0 and totalFrames when isLooping is false", () => {
+      const { stepFrame, setIsLooping, setCurrentFrame, setTotalFrames } = useTransportStore.getState()
+      setIsLooping(false)
+      setTotalFrames(100)
+      setCurrentFrame(0)
+
+      stepFrame(-5)
+      expect(useTransportStore.getState().currentFrame).toBe(0)
+
+      setCurrentFrame(100)
+      stepFrame(10)
+      expect(useTransportStore.getState().currentFrame).toBe(100)
+    })
+
+    it("toggles timeline drawer state", () => {
+      const { toggleDrawer, setIsDrawerOpen } = useTransportStore.getState()
+      expect(useTransportStore.getState().isDrawerOpen).toBe(true)
+
+      toggleDrawer()
+      expect(useTransportStore.getState().isDrawerOpen).toBe(false)
+
+      setIsDrawerOpen(true)
+      expect(useTransportStore.getState().isDrawerOpen).toBe(true)
+    })
+
+    it("updates fps and recalculates time safely", () => {
+      const { setFps, setCurrentFrame } = useTransportStore.getState()
+      setCurrentFrame(60)
+      expect(useTransportStore.getState().playbackTime).toBe(1.0)
+
+      setFps(30)
+      expect(useTransportStore.getState().fps).toBe(30)
+      expect(useTransportStore.getState().playbackTime).toBe(2.0)
+    })
   })
 })

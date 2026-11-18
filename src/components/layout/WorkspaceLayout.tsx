@@ -1,11 +1,13 @@
-import { useCallback, useLayoutEffect } from "react"
+import { useCallback, useLayoutEffect, useEffect } from "react"
 import { Group, Panel, Separator, usePanelRef, type Layout } from "react-resizable-panels"
 import { useLayoutStore } from "@/stores/layoutStore"
+import { useTransportStore } from "@/stores/transportStore"
 import { ActivityBar } from "./ActivityBar"
 import { SidebarDock } from "./SidebarDock"
 import { CenterStage } from "./CenterStage"
 import { RightInspector } from "./RightInspector"
 import { ConsoleDrawer } from "./ConsoleDrawer"
+import { BottomTimelineDrawer } from "./BottomTimelineDrawer"
 import { StatusBar } from "./StatusBar"
 import { SEPARATOR_H, SEPARATOR_V, usePersistedGroup } from "./usePersistedGroup"
 import { cn } from "@/lib/utils"
@@ -21,11 +23,67 @@ function useCollapseSync(ref: ReturnType<typeof usePanelRef>, open: boolean) {
 }
 
 /**
+ * Keyboard shortcuts for Left/Right arrow to step frames,
+ * and Space to toggle play/pause when canvas or timeline is focused.
+ */
+function useWorkspaceShortcuts() {
+  const stepFrame = useTransportStore((state) => state.stepFrame)
+  const togglePlay = useTransportStore((state) => state.togglePlay)
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (!target) return
+
+      const tagName = target.tagName ? target.tagName.toLowerCase() : ""
+      // Never intercept inside text inputs, textareas, selects, or contentEditable
+      if (tagName === "input" || tagName === "textarea" || tagName === "select" || target.isContentEditable) {
+        return
+      }
+
+      // Monaco editor owns its own arrows and shortcuts
+      if (target.closest(".monaco-editor")) {
+        return
+      }
+
+      // Check if timeline drawer or canvas/viewport is focused
+      const isTimeline = Boolean(target.closest('[data-testid="bottom-timeline-drawer"]'))
+      const isCanvasOrStage = Boolean(
+        target.closest('[data-testid="viewport-canvas"], canvas, [data-testid="viewport-container"], [data-center-stage], [data-testid="workspace-layout"]')
+      )
+      const isFocused = isTimeline || isCanvasOrStage || target === document.body
+
+      if (!isFocused) return
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault()
+        stepFrame(-1)
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault()
+        stepFrame(1)
+      } else if (e.code === "Space") {
+        // Node-graph canvas uses Space to open its node palette
+        if (target.closest(".react-flow, [data-node-graph]") && !isTimeline) {
+          return
+        }
+        e.preventDefault()
+        togglePlay()
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [stepFrame, togglePlay])
+}
+
+/**
  * Shell: activity bar | sidebar | (stage over console) | inspector, then status bar.
  * Every panel is always mounted; open/closed is a Panel collapse (plus `inert`), so toggling a panel can never
  * remount Viewport or Monaco.
  */
 export function WorkspaceLayout() {
+  useWorkspaceShortcuts()
+
   const isLeftSidebarOpen = useLayoutStore((state) => state.isLeftSidebarOpen)
   const isRightInspectorOpen = useLayoutStore((state) => state.isRightInspectorOpen)
   const isConsoleOpen = useLayoutStore((state) => state.isConsoleOpen)
@@ -81,6 +139,7 @@ export function WorkspaceLayout() {
           </Panel>
         </Group>
 
+        <BottomTimelineDrawer />
         <StatusBar />
       </div>
     </div>

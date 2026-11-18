@@ -21,7 +21,7 @@ import type {
 import { TEXTURE_LOADING } from "./types"
 import type { RenderQueue } from "@/core/graphCompiler"
 import type { UniformValue, EnvironmentSettings } from "@/stores/projectStore"
-import { generateEnvironmentRGBA, ENVIRONMENT_PRESETS } from "@/core/environmentGenerator"
+import { ENVIRONMENT_PRESETS } from "@/core/environmentGenerator"
 import {
   WebGL2Framebuffer,
   PASSTHROUGH_VERTEX,
@@ -66,6 +66,7 @@ import skyChunk from "../shaders/fidelity/sky.glsl?raw"
 import { customModelRegistry } from "@/core/customModelRegistry"
 import { performanceTelemetry } from "@/core/performanceTelemetry"
 import { renderCoordinator } from "@/core/renderCoordinator"
+import { useViewportModeStore } from "@/stores/viewportModeStore"
 
 interface WebGL2PostProcessPass {
   id: string
@@ -98,7 +99,6 @@ const TARGET: [number, number, number] = [0, 0, 0]
 const UP: [number, number, number] = [0, 1, 0]
 const QUAD_VERTICES = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1])
 const IDENTITY_F32 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
-const EYE_X = EYE[0], EYE_Y = EYE[1], EYE_Z = EYE[2]
 
 // ---------------------------------------------------------------------------------------------
 // Fidelity layer (W4). Frame pass order, every stage optional and settings driven:
@@ -331,6 +331,9 @@ export class WebGL2Adapter implements RenderAdapter {
       map: null as WebGLUniformLocation | null, moments: null as WebGLUniformLocation | null, cube: null as WebGLUniformLocation | null,
       lightVP: null as WebGLUniformLocation | null, params: null as WebGLUniformLocation | null, enabled: null as WebGLUniformLocation | null,
     },
+    cameraPos: null as WebGLUniformLocation | null,
+    viewMatrix: null as WebGLUniformLocation | null,
+    projMatrix: null as WebGLUniformLocation | null,
   }
   private resolvedLocs = new Map<string, WebGLUniformLocation | null>()
   private audioMirror = new Uint8Array(1024)
@@ -649,6 +652,9 @@ export class WebGL2Adapter implements RenderAdapter {
     f.envRot = this.findUniformLoc("envRotation") || this.findUniformLoc("u_envRotation")
     f.shadow.map = this.getUniformLoc("u_shadowMap"); f.shadow.moments = this.getUniformLoc("u_shadowMoments"); f.shadow.cube = this.getUniformLoc("u_shadowCubeMap")
     f.shadow.lightVP = this.getUniformLoc("u_lightVP"); f.shadow.params = this.getUniformLoc("u_shadowParams"); f.shadow.enabled = this.getUniformLoc("u_shadowEnabled")
+    f.cameraPos = this.findUniformLoc("u_camera_pos") || this.findUniformLoc("camera_pos") || this.findUniformLoc("u_camPos") || this.findUniformLoc("u_cameraPos")
+    f.viewMatrix = this.findUniformLoc("u_view_matrix") || this.findUniformLoc("view_matrix") || this.findUniformLoc("u_viewMatrix") || this.findUniformLoc("u_view")
+    f.projMatrix = this.findUniformLoc("u_proj_matrix") || this.findUniformLoc("proj_matrix") || this.findUniformLoc("u_projMatrix") || this.findUniformLoc("u_proj") || this.findUniformLoc("u_projection")
     for (const b of this.boundTextureList) this.findUniformLoc(b.name)
     for (const q of this.queueTextures) this.findUniformLoc(q.name) || this.findUniformLoc("u_texture")
     for (const name of this.authoritativeUniforms.keys()) this.findUniformLoc(name)
@@ -987,6 +993,12 @@ export class WebGL2Adapter implements RenderAdapter {
 
   recompileShader(source: string) {
     const gl = this.gl; if (!gl || !this.initialized) return
+    if (!source || !source.trim()) {
+      this.program = null
+      useProjectStore.getState().setLastCompileError(null)
+      renderCoordinator.requestRender()
+      return
+    }
     const customVert = useProjectStore.getState().vertexShaderSource
     let vertSource = customVert || defaultVertSource, fragSource = source
     if (source.includes("#ifdef FRAGMENT")) { const parts = source.split("#ifdef FRAGMENT"); vertSource = parts[0].replace("// Fragment shader", "").trim(); fragSource = parts[1].replace("#endif", "").trim() }
@@ -1390,7 +1402,12 @@ export class WebGL2Adapter implements RenderAdapter {
     const angleX = (time / 1000) * SPIN_X
     const angleY = (time / 1000) * SPIN_Y
     const aspect = W / (H || 1)
+    const vpState = useViewportModeStore.getState()
+    const cameraPos = vpState.getCameraPosition()
+    const targetPos = vpState.target
     setPerspectiveMatrixGL(this.projMatrix, Math.PI / 4, aspect, 0.1, 100)
+    setLookAtMatrix(this.viewMatrix, cameraPos, targetPos, UP)
+    invertMat4(this.invViewMatrix, this.viewMatrix)
 
     // TAA: sub-pixel Halton jitter is applied to the projection for rasterisation only, then restored.
     let jittered = false
@@ -1557,7 +1574,8 @@ export class WebGL2Adapter implements RenderAdapter {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     gl.useProgram(fx.program)
     const rough = this.numUniform("roughness", 0.5), metal = this.numUniform("metallic", 0)
-    this.u3f(fx, "u_camPos", EYE_X, EYE_Y, EYE_Z)
+    const camPos = useViewportModeStore.getState().getCameraPosition()
+    this.u3f(fx, "u_camPos", camPos[0], camPos[1], camPos[2])
     this.uM4(fx, "u_mvp", this.mvpMatrix); this.uM4(fx, "u_mvpUnjit", this.mvpUnjit); this.uM4(fx, "u_prevMvp", this.prevMvp)
     this.uM4(fx, "u_model", this.rotMatrix)
     this.u3f(fx, "u_color", this.colorBuffer[0], this.colorBuffer[1], this.colorBuffer[2])
@@ -1644,7 +1662,8 @@ export class WebGL2Adapter implements RenderAdapter {
     this.u3f(fx, "u_lightDir", lDirX, lDirY, lDirZ)
     this.u3f(fx, "u_lightColor", lColR, lColG, lColB)
     this.u1f(fx, "u_lightIntensity", lInt)
-    this.u3f(fx, "u_camPos", EYE_X, EYE_Y, EYE_Z)
+    const camPos = useViewportModeStore.getState().getCameraPosition()
+    this.u3f(fx, "u_camPos", camPos[0], camPos[1], camPos[2])
     this.u1f(fx, "u_envExposure", useProjectStore.getState().environmentSettings?.exposure ?? 1.0)
     this.tex(fx, "u_envMap", U_ENV, this.envTexture)
     const shadowOn = this.shadowSettings.enabled && !!this.shadowMapTex
@@ -1793,10 +1812,33 @@ export class WebGL2Adapter implements RenderAdapter {
     const resLoc = this.findUniformLoc("u_resolution") ?? this.findUniformLoc("resolution")
     if (resLoc) gl.uniform2f(resLoc, gl.drawingBufferWidth, gl.drawingBufferHeight)
 
+    // Dynamic camera uniforms injected every frame
+    const vpState = useViewportModeStore.getState()
+    const cameraPos = vpState.getCameraPosition()
+    if (fl.cameraPos) gl.uniform3f(fl.cameraPos, cameraPos[0], cameraPos[1], cameraPos[2])
+    if (fl.viewMatrix) gl.uniformMatrix4fv(fl.viewMatrix, false, this.viewMatrix)
+    if (fl.projMatrix) gl.uniformMatrix4fv(fl.projMatrix, false, this.projMatrix)
+
     if (this.uniformsDirty) {
       if (this.colorLocation) gl.uniform3fv(this.colorLocation, this.colorBuffer)
       for (const [name, val] of this.authoritativeUniforms.entries()) {
-        if (name === "color" || name === "u_color" || name === "u_mvp" || name === "mvp" || name === "time" || name === "u_time" || name === "resolution" || name === "u_resolution") continue
+        if (
+          name === "color" ||
+          name === "u_color" ||
+          name === "u_mvp" ||
+          name === "mvp" ||
+          name === "time" ||
+          name === "u_time" ||
+          name === "resolution" ||
+          name === "u_resolution" ||
+          name === "u_camera_pos" ||
+          name === "camera_pos" ||
+          name === "u_view_matrix" ||
+          name === "view_matrix" ||
+          name === "u_proj_matrix" ||
+          name === "proj_matrix"
+        )
+          continue
         const loc = this.findUniformLoc(name)
         if (loc) this.applyUniform(loc, val)
       }
@@ -2038,18 +2080,6 @@ export class WebGL2Adapter implements RenderAdapter {
       const imgSrc = presetMeta?.imageSrc
       if (imgSrc && typeof window !== "undefined" && typeof fetch === "function") {
         this.loadCustomEnvironment(imgSrc, settings.preset)
-      }
-
-      const rgba = generateEnvironmentRGBA(settings.preset, 512, 256)
-      const tex = gl.createTexture()
-      if (tex) {
-        gl.bindTexture(gl.TEXTURE_2D, tex)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 512, 256, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        this.envTexture = tex
       }
     }
 
@@ -2514,6 +2544,23 @@ export class WebGL2Adapter implements RenderAdapter {
       const supplied = req.uniforms ?? {}
       const t = Number((supplied.time ?? supplied.u_time)?.value)
       if (entry.time) gl.uniform1f(entry.time, Number.isFinite(t) ? t : 0)
+      const camLoc = gl.getUniformLocation(entry.program, "u_camera_pos") ?? gl.getUniformLocation(entry.program, "camera_pos")
+      if (camLoc) {
+        const eye = useViewportModeStore.getState().getCameraPosition()
+        gl.uniform3f(camLoc, eye[0], eye[1], eye[2])
+      }
+      const viewLoc = gl.getUniformLocation(entry.program, "u_view_matrix") ?? gl.getUniformLocation(entry.program, "view_matrix")
+      if (viewLoc) {
+        const eye = useViewportModeStore.getState().getCameraPosition()
+        const tgt = useViewportModeStore.getState().target
+        const vm = setLookAtMatrix(new Float32Array(16), eye, tgt, UP)
+        gl.uniformMatrix4fv(viewLoc, false, vm)
+      }
+      const projLoc = gl.getUniformLocation(entry.program, "u_proj_matrix") ?? gl.getUniformLocation(entry.program, "proj_matrix")
+      if (projLoc) {
+        const pm = setPerspectiveMatrixGL(new Float32Array(16), Math.PI / 4, w / h, 0.1, 100)
+        gl.uniformMatrix4fv(projLoc, false, pm)
+      }
       for (const [name, val] of Object.entries(supplied)) {
         if (!val || name === "time" || name === "u_time" || name === "u_resolution") continue
         let loc = entry.locs.get(name)
