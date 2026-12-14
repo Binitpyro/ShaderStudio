@@ -416,3 +416,106 @@ void main() {
         println!("  uniform: {}, type: {}, kind: {}", u.name, u.type_name, u.kind);
     }
 }
+
+#[test]
+fn test_reflection_filters_io_and_storage_and_aligns_fallback() {
+    let wgsl = r#"
+struct VertexInput {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+};
+struct Particle {
+    pos: vec3f,
+    vel: vec3f,
+};
+struct Uniforms {
+    time: f32,
+    tint: vec4f,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
+
+@vertex
+fn vs_main(v: VertexInput) -> @builtin(position) vec4f {
+    return vec4f(v.position, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4f {
+    return u.tint * u.time + vec4f(particles[0].pos, 1.0);
+}
+"#;
+    let uniforms = reflection::reflect_uniforms(wgsl, "wgsl");
+    let names: Vec<&str> = uniforms.iter().map(|u| u.name.as_str()).collect();
+    assert_eq!(names, vec!["time", "tint"]);
+    assert!(!names.contains(&"position"));
+    assert!(!names.contains(&"vel"));
+    assert_eq!(uniforms[0].offset, 0);
+    assert_eq!(uniforms[1].offset, 16);
+
+    // Fallback alignment: f32 (0..4) followed by vec4f (16..32, aligned to 16)
+    let snippet = "struct Settings {\n  gain: f32,\n  color: vec4f,\n};\n";
+    let fb = reflection::reflect_uniforms(snippet, "wgsl");
+    assert_eq!(fb.len(), 2);
+    assert_eq!(fb[0].offset, 0);
+    assert_eq!(fb[1].offset, 16);
+}
+
+#[test]
+fn test_obj_preserves_explicit_vn_and_rejects_out_of_range() {
+    // Mixed explicit vn on face 1 and omitted vn on face 2: explicit vn must be preserved
+    let obj = r#"
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+vn 0.0 0.0 -1.0
+f 1//1 2//1 3//1
+f 1 2 4
+"#;
+    let mesh = obj_parser::parse_and_normalize_obj(obj, "mixed.obj").expect("Mixed OBJ failed");
+    assert_eq!(mesh.triangle_count, 2);
+    // First triangle vertices (0..3) had explicit vn (0, 0, -1), even though face 1..3 cross product is +Z
+    for v in 0..3 {
+        assert!((mesh.normals[v * 3 + 2] - (-1.0)).abs() < 1e-4, "Explicit vn was overwritten!");
+    }
+
+    // Out-of-range negative and positive vertex indices must return Err instead of wrapping/corrupting
+    let bad_neg = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -99 1 2\n";
+    assert!(obj_parser::parse_and_normalize_obj(bad_neg, "bad_neg.obj").is_err());
+
+    let bad_pos = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n";
+    assert!(obj_parser::parse_and_normalize_obj(bad_pos, "bad_pos.obj").is_err());
+}
+
+#[test]
+fn test_baker_checked_mul_overflow_and_wgsl_transpile() {
+    let cfg = BakeConfig {
+        width: u32::MAX,
+        height: 4,
+        normal_strength: 2.0,
+        invert_normal_y: false,
+        ao_strength: 1.0,
+        metallic_mode: "auto".to_string(),
+    };
+    assert!(baker::generate_pixel_buffers(&[], &cfg).is_err());
+    assert!(baker::png_encoder::encode_png_rgba(u32::MAX, 4, &[]).is_err());
+
+    let wgsl = r#"
+struct U { tint: vec4f, time: f32 };
+@group(0) @binding(0) var<uniform> u: U;
+@fragment
+fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+    return u.tint * sin(u.time + uv.x);
+}
+"#;
+    let godot = transpiler::transpile(&TranspileRequest {
+        shader_source: wgsl.to_string(),
+        shader_name: None,
+        target: "godot".to_string(),
+        source_lang: "wgsl".to_string(),
+    })
+    .expect("WGSL -> Godot failed");
+    assert!(godot.contains("shader_type spatial;"));
+    assert!(!godot.contains("@fragment"));
+    assert!(!godot.contains("void main()"));
+}

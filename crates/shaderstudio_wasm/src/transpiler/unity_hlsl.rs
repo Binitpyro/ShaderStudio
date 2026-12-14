@@ -1,4 +1,6 @@
 use super::reflection::ReflectedUniform;
+use super::extract_glsl_parts;
+pub use super::replace_token_boundary;
 
 pub fn transpile_to_unity_hlsl(
     shader_name: &str,
@@ -7,9 +9,10 @@ pub fn transpile_to_unity_hlsl(
 ) -> String {
     let mut property_lines = Vec::new();
     let mut cbuffer_lines = Vec::new();
+    let mut sampler_lines = Vec::new();
 
     for u in uniforms {
-        if u.name == "u_time" || u.name == "time" || u.name == "u_resolution" || u.name == "resolution" {
+        if matches!(u.name.as_str(), "u_time" | "time" | "u_resolution" | "resolution" | "u_mouse") {
             continue;
         }
 
@@ -24,6 +27,7 @@ pub fn transpile_to_unity_hlsl(
             cbuffer_lines.push(format!("            float2 _{};", u.name));
         } else if u.kind == "texture" {
             property_lines.push(format!("        _{} (\"{}\", 2D) = \"white\" {{}}", u.name, u.name));
+            sampler_lines.push(format!("            sampler2D _{};", u.name));
         } else {
             property_lines.push(format!("        _{} (\"{}\", Float) = 1.0", u.name, u.name));
             cbuffer_lines.push(format!("            float _{};", u.name));
@@ -42,8 +46,14 @@ pub fn transpile_to_unity_hlsl(
         cbuffer_lines.join("\n")
     };
 
+    let sampler_block = if sampler_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n", sampler_lines.join("\n"))
+    };
+
     // Body replacements using whole token / word boundaries (\b)
-    let replacements: [(&str, &str); 26] = [
+    let replacements: [(&str, &str); 27] = [
         ("gl_FragCoord.xy", "i.positionCS.xy"),
         ("gl_FragCoord", "i.positionCS"),
         ("u_resolution.xy", "_ScreenParams.xy"),
@@ -70,18 +80,36 @@ pub fn transpile_to_unity_hlsl(
         ("fract", "frac"),
         ("mix", "lerp"),
         ("texture2D", "tex2D"),
+        ("texture", "tex2D"),
     ];
 
-    let mut hlsl_body = shader_source.to_string();
-    for (target, replacement) in replacements {
-        hlsl_body = replace_token_boundary(&hlsl_body, target, replacement);
-    }
-
-    for u in uniforms {
-        if u.name != "u_time" && u.name != "time" && u.name != "u_resolution" && u.name != "resolution" {
-            hlsl_body = replace_token_boundary(&hlsl_body, &u.name, &format!("_{}", u.name));
+    let translate = |src: &str| {
+        let mut out = src.to_string();
+        for (target, replacement) in replacements {
+            out = replace_token_boundary(&out, target, replacement);
         }
-    }
+        for u in uniforms {
+            if !matches!(u.name.as_str(), "u_time" | "time" | "u_resolution" | "resolution" | "u_mouse") {
+                out = replace_token_boundary(&out, &u.name, &format!("_{}", u.name));
+            }
+        }
+        out
+    };
+
+    let (prelude, body) = extract_glsl_parts(shader_source);
+    let hlsl_prelude = translate(&prelude);
+    let hlsl_body = translate(&body);
+
+    let prelude_section = if hlsl_prelude.trim().is_empty() {
+        String::new()
+    } else {
+        let indented_prelude = hlsl_prelude
+            .lines()
+            .map(|l| format!("            {}", l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n{}\n", indented_prelude)
+    };
 
     let indented_body = hlsl_body
         .lines()
@@ -138,7 +166,7 @@ Shader "{shader_name}"
             CBUFFER_START(UnityPerMaterial)
 {cbuffer_block}
             CBUFFER_END
-
+{sampler_block}{prelude_section}
             Varyings vert(Attributes input)
             {{
                 Varyings output;
@@ -164,51 +192,4 @@ Shader "{shader_name}"
     FallBack "Hidden/Universal Render Pipeline/FallbackError"
 }}
 "#)
-}
-
-#[inline]
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Replaces whole-token / word-bounded occurrences (`\b`) of `target` in `source` with `replacement`.
-/// Ensures that identifiers containing `target` as a substring (e.g. `custom_u_resolution`) are not corrupted.
-pub fn replace_token_boundary(source: &str, target: &str, replacement: &str) -> String {
-    if target.is_empty() {
-        return source.to_string();
-    }
-
-    let mut result = String::with_capacity(source.len() + 32);
-    let bytes = source.as_bytes();
-    let target_len = target.len();
-    let mut i = 0;
-
-    while i < source.len() {
-        if let Some(pos) = source[i..].find(target) {
-            let start = i + pos;
-            let end = start + target_len;
-
-            let before_ok = start == 0 || !is_ident_char(bytes[start - 1]);
-            let after_ok = end >= source.len() || !is_ident_char(bytes[end]);
-
-            if before_ok && after_ok {
-                result.push_str(&source[i..start]);
-                result.push_str(replacement);
-                i = end;
-            } else {
-                result.push_str(&source[i..start + 1]);
-                i = start + 1;
-            }
-        } else {
-            result.push_str(&source[i..]);
-            break;
-        }
-    }
-
-    result
-}
-
-#[allow(dead_code)]
-fn regex_lite_replace(name: &str, body: &str) -> Result<String, ()> {
-    Ok(replace_token_boundary(body, name, &format!("_{}", name)))
 }

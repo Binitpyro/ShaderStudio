@@ -58,9 +58,17 @@ pub struct PbrBakeOutput {
 pub fn generate_pixel_buffers(pixels: &[u8], config: &BakeConfig) -> Result<RawPixelBuffers, String> {
     let width = config.width;
     let height = config.height;
-    let total_pixels = (width * height) as usize;
+    if width == 0 || height == 0 {
+        return Err("Width and height must be greater than 0".to_string());
+    }
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("Dimensions {}x{} overflow pixel count", width, height))?;
+    let expected_bytes = total_pixels
+        .checked_mul(4)
+        .ok_or_else(|| format!("Dimensions {}x{}x4 overflow byte count", width, height))?;
 
-    if pixels.len() != total_pixels * 4 {
+    if pixels.len() != expected_bytes {
         return Err(format!(
             "Pixel slice length {} does not match dimensions {}x{}x4",
             pixels.len(),
@@ -80,16 +88,17 @@ pub fn generate_pixel_buffers(pixels: &[u8], config: &BakeConfig) -> Result<RawP
 
     // 2. Allocate output buffers
     let albedo = pixels.to_vec();
-    let mut height_map = vec![0u8; total_pixels * 4];
-    let mut normal = vec![0u8; total_pixels * 4];
-    let mut roughness = vec![0u8; total_pixels * 4];
-    let mut metallic = vec![0u8; total_pixels * 4];
-    let mut ao = vec![0u8; total_pixels * 4];
+    let mut height_map = vec![0u8; expected_bytes];
+    let mut normal = vec![0u8; expected_bytes];
+    let mut roughness = vec![0u8; expected_bytes];
+    let mut metallic = vec![0u8; expected_bytes];
+    let mut ao = vec![0u8; expected_bytes];
 
     for y in 0..height {
         for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let h_center = heights[(y * width + x) as usize];
+            let pixel_idx = (y as usize) * (width as usize) + (x as usize);
+            let idx = pixel_idx * 4;
+            let h_center = heights[pixel_idx];
             let h_byte = (h_center * 255.0).round().clamp(0.0, 255.0) as u8;
 
             // Height Map
