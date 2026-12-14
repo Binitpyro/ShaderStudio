@@ -176,4 +176,37 @@ describe("remaining transpiler branches", () => {
     const res = await generateExport("nope" as never, { glslSource: "void main() {}" })
     expect("error" in res && res.error).toMatch(/Unknown export target/)
   })
+
+  it("glTF export packs roughness/metallic buffers via packOrmTexture, accepts Blob/Buffer maps, and detects shaderLanguage", async () => {
+    const { exportGltf2Material } = await import("@/core/gltfExporter")
+    const roughnessBuf = new Uint8Array([200, 0, 0, 255])
+    const metallicBuf = new Uint8Array([50, 0, 0, 255])
+    const res = exportGltf2Material("PackedPbr", false, {
+      shaderSource: "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }",
+      bakedMaps: {
+        albedo: { width: 1, height: 1, buffer: new Uint8Array([255, 128, 64, 255]) },
+        roughness: { width: 1, height: 1, buffer: roughnessBuf },
+        metallic: { width: 1, height: 1, buffer: metallicBuf },
+      },
+    })
+    expect(res.gltfJson.images).toHaveLength(2)
+    expect(res.gltfJson.images[0].uri.startsWith("data:image/png;base64,")).toBe(true)
+    expect(res.gltfJson.materials[0].pbrMetallicRoughness.metallicRoughnessTexture).toEqual({ index: 1 })
+    expect(res.gltfJson.materials[0].extras.shaderStudio.language).toBe("wgsl")
+
+    const origCreateObjectURL = URL.createObjectURL
+    ;(URL as any).createObjectURL = () => "blob:mock-gltf-normal"
+    try {
+      const blobUrlRes = exportGltf2Material("BlobMat", false, {
+        bakedMaps: {
+          normal: { blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }) },
+        },
+      })
+      expect(blobUrlRes.gltfJson.images).toHaveLength(1)
+      expect(blobUrlRes.gltfJson.images[0].uri).toBe("blob:mock-gltf-normal")
+      expect(blobUrlRes.gltfJson.materials[0].normalTexture).toEqual({ index: 0 })
+    } finally {
+      ;(URL as any).createObjectURL = origCreateObjectURL
+    }
+  })
 })

@@ -1,12 +1,7 @@
 #version 300 es
 precision highp float;
 
-uniform mat4 u_mvp;
-uniform float u_time;
 uniform float u_audio_bass;
-uniform float u_audio_mid;
-uniform float u_audio_treble;
-uniform float u_audio_level;
 uniform float u_audio_beat;
 uniform sampler2D u_audioTexture;
 
@@ -14,7 +9,7 @@ in vec3 v_position;
 out vec4 fragColor;
 
 void main() {
-  vec2 uv = v_position.xy * 2.0;
+  vec2 uv = v_position.xy;
   float dist = length(uv);
   float angle = atan(uv.y, uv.x);
   float normAngle = (angle + 3.14159265) / (2.0 * 3.14159265);

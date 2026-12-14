@@ -2598,4 +2598,73 @@ describe("Viewport (real component, effect-aware harness)", () => {
       expect(continuous).not.toHaveBeenCalledWith("audio-modulation", true) // polling stopped
     })
   })
+describe("Visibility & Zero-Idle Loop Invariants", () => {
+    it("suspends loop execution when document is hidden and recovers on visible", () => {
+      const listeners: Array<() => void> = []
+      const fakeDoc = {
+        hidden: false,
+        addEventListener: vi.fn((event: string, fn: () => void) => {
+          if (event === "visibilitychange") listeners.push(fn)
+        }),
+        removeEventListener: vi.fn(),
+      }
+      const origDoc = (globalThis as any).document
+      ;(globalThis as any).document = fakeDoc
+
+      try {
+        const coord = new RenderCoordinator()
+        coord.start()
+        expect(coord.getIsDocumentHidden()).toBe(false)
+        expect(coord.getIsRunning()).toBe(true)
+
+        // Hide document
+        fakeDoc.hidden = true
+        listeners.forEach((fn) => fn())
+        expect(coord.getIsDocumentHidden()).toBe(true)
+
+        // Unhide document
+        fakeDoc.hidden = false
+        listeners.forEach((fn) => fn())
+        expect(coord.getIsDocumentHidden()).toBe(false)
+
+        coord.dispose()
+        expect(fakeDoc.removeEventListener).toHaveBeenCalledWith("visibilitychange", expect.any(Function))
+      } finally {
+        ;(globalThis as any).document = origDoc
+      }
+    })
+
+    it("rejects captureNextFrame when document is hidden, times out if unrendered, and re-attaches visibilitychange on start after dispose", async () => {
+      const listeners: Array<() => void> = []
+      const fakeDoc = {
+        hidden: true,
+        addEventListener: vi.fn((event: string, fn: () => void) => {
+          if (event === "visibilitychange") listeners.push(fn)
+        }),
+        removeEventListener: vi.fn(),
+      }
+      const origDoc = (globalThis as any).document
+      ;(globalThis as any).document = fakeDoc
+
+      try {
+        const coord = new RenderCoordinator()
+        coord.start()
+
+        await expect(coord.captureNextFrame()).rejects.toThrow(/hidden|suspended/i)
+
+        fakeDoc.hidden = false
+        listeners.forEach((fn) => fn())
+        // No active continuous/dirty frame ticks, so captureNextFrame times out cleanly
+        await expect(coord.captureNextFrame(25)).rejects.toThrow(/timed out/i)
+
+        coord.dispose()
+        const addCountBeforeRestart = fakeDoc.addEventListener.mock.calls.length
+        coord.start()
+        expect(fakeDoc.addEventListener.mock.calls.length).toBe(addCountBeforeRestart + 1)
+        coord.dispose()
+      } finally {
+        ;(globalThis as any).document = origDoc
+      }
+    })
+  })
 })

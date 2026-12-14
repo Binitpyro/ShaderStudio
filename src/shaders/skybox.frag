@@ -18,7 +18,7 @@ void main() {
   vec3 rayDir = normalize(u_camForward + v_clipCoord.x * u_camRight + v_clipCoord.y * u_camUp);
 
   float phi = acos(clamp(rayDir.y, -1.0, 1.0));
-  float v = 1.0 - (phi / PI);
+  float v = phi / PI;
 
   float theta = atan(rayDir.x, -rayDir.z) + u_rotation;
   float uCoord = (theta / (2.0 * PI)) + 0.5;

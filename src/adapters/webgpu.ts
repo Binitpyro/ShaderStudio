@@ -68,6 +68,7 @@ interface WebGPUPostProcessPass {
   uniformBuffer: GPUBuffer | null
   uniformValues: Record<string, number | number[]>
   bindGroupCache?: Map<GPUTextureView, GPUBindGroup>
+  taaParityCache?: [Map<GPUTextureView, GPUBindGroup>, Map<GPUTextureView, GPUBindGroup>]
 }
 
 interface PostProcessStep {
@@ -460,7 +461,8 @@ export class WebGPUAdapter implements RenderAdapter {
   private statTriangles = 0
   private frameStats: FrameStats = { drawCalls: 0, triangles: 0 }
   private skyboxArray = new Float32Array(16)
-  private ppScratch = new Float32Array(4)
+  private ppScratch = new Float32Array(8)
+  private ppScratch4 = this.ppScratch.subarray(0, 4)
   private loadingTextures = new Set<string>()
   private postProcessSignature = ""
   // ---- Fidelity layer (shadows, deferred, post effects, sky, previews) ----
@@ -515,6 +517,10 @@ export class WebGPUAdapter implements RenderAdapter {
   private taaHistoryViews: [GPUTextureView | null, GPUTextureView | null] = [null, null]
   private taaHistoryIndex = 0
   private taaHistoryValid = false
+  private userTaaHistory: [GPUTexture | null, GPUTexture | null] = [null, null]
+  private userTaaHistoryViews: [GPUTextureView | null, GPUTextureView | null] = [null, null]
+  private userTaaHistoryIndex = 0
+  private userTaaHistoryValid = false
   private userDepthTex: GPUTexture | null = null
   private userDepthView: GPUTextureView | null = null
   private userNeedsDepth = false
@@ -528,7 +534,7 @@ export class WebGPUAdapter implements RenderAdapter {
   private lightingDesc = { label: "DeferredLightingPass", colorAttachments: [{ view: null as any, clearValue: BG_CLEAR, loadOp: "clear" as const, storeOp: "store" as const }] }
   private passTimings = { shadow: 0, gbuffer: 0, lighting: 0, ssr: 0, postprocess: 0 }
   private previewChain: Promise<unknown> = Promise.resolve()
-  private previewCache = new Map<string, { pipeline: GPURenderPipeline; mode: "mesh" | "quad" | "tri" } | null>()
+  private previewCache = new Map<string, { pipeline: GPURenderPipeline; mode: "mesh" | "quad" | "tri"; needsVertexBuffer: boolean } | null>()
   private previewQuad: GPUBuffer | null = null
   /** Textures uploaded for node previews only (keyed by id, invalidated by version); the render queue's own cache is reused first. */
   private previewTextures = new Map<string, { version: string; tex: GPUTexture }>()
@@ -1130,14 +1136,15 @@ export class WebGPUAdapter implements RenderAdapter {
         pass.bindGroupCache?.clear()
       }
     }
-    // Blur/FXAA/TAA uniforms bake the canvas size: refresh them for the new dimensions.
+    this.createTaaHistory()
+    this.createUserTaaHistory()
+    // Blur/FXAA/TAA uniforms bake the canvas size and history validity: refresh them for the new dimensions.
     for (const pass of this.postProcessPasses) {
       if (pass.passType === "blur" || pass.passType === "fxaa" || pass.passType === "taa") this.writePostProcessUniforms(pass)
     }
     if (this.state.pipelineMode === "deferred") {
       this.initGBuffer(canvasWidth, canvasHeight)
     }
-    this.createTaaHistory()
     this.createUserDepth()
     this.invalidateFxBindGroups()
   }
@@ -1734,6 +1741,7 @@ export class WebGPUAdapter implements RenderAdapter {
       renderPass.end()
     }
 
+    const prevUserTaaValid = this.userTaaHistoryValid
     if (usePostProcess) {
       const tPost = nowMs()
       if (this.userNeedsDepth && this.depthCopyPass && this.userDepthView) this.encodeFxPass(commandEncoder, this.depthCopyPass, this.defaultView!, this.userDepthView)
@@ -1760,6 +1768,11 @@ export class WebGPUAdapter implements RenderAdapter {
     // Fx block last: writes are queue-ordered, so it is current for every pass of this submit.
     if (fxNeeded) this.writeFxUniforms(deferred, meshPath)
     this.device.queue.submit([commandEncoder.finish()])
+    if (!prevUserTaaValid && this.userTaaHistoryValid) {
+      for (const pass of this.postProcessPasses) {
+        if (pass.passType === "taa") this.writePostProcessUniforms(pass)
+      }
+    }
     this.prevMvp.set(this.mvpMatrix)
     this.frameStats.drawCalls = this.statDraws
     this.frameStats.triangles = this.statTriangles
@@ -1771,7 +1784,15 @@ export class WebGPUAdapter implements RenderAdapter {
   /** One user post-process pass (graph node), reading `inputView` and writing `passTarget`. */
   private encodeUserPass(encoder: GPUCommandEncoder, pass: WebGPUPostProcessPass, inputView: GPUTextureView, passTarget: GPUTextureView) {
     if (!pass.bindGroupCache) pass.bindGroupCache = new Map()
-    let passBindGroup = pass.bindGroupCache.get(inputView)
+    const isTaa = pass.passType === "taa"
+    const parity = isTaa ? this.userTaaHistoryIndex : 0
+    let passBindGroup: GPUBindGroup | undefined
+    if (isTaa) {
+      if (!pass.taaParityCache) pass.taaParityCache = [new Map(), new Map()]
+      passBindGroup = pass.taaParityCache[parity].get(inputView)
+    } else {
+      passBindGroup = pass.bindGroupCache.get(inputView)
+    }
     if (!passBindGroup) {
       const bindEntries: GPUBindGroupEntry[] = [
         { binding: 0, resource: this.postProcessSampler! },
@@ -1786,22 +1807,37 @@ export class WebGPUAdapter implements RenderAdapter {
         bindEntries.push({ binding: 4, resource: this.gBufferViews?.normal || dummy })
       } else if (pass.passType === "dof") {
         bindEntries.push({ binding: 3, resource: this.userDepthView || dummy })
-      } else if (pass.passType === "taa") {
-        bindEntries.push({ binding: 3, resource: dummy })
+      } else if (isTaa) {
+        bindEntries.push({ binding: 3, resource: this.userTaaHistoryViews[parity] || dummy })
         bindEntries.push({ binding: 4, resource: this.gBufferViews?.motion || dummy })
       }
       passBindGroup = this.device!.createBindGroup({ layout: pass.bindGroupLayout, entries: bindEntries })
+      if (isTaa) {
+        pass.taaParityCache![parity].set(inputView, passBindGroup)
+      }
+    }
+    if (isTaa) {
+      pass.bindGroupCache.set(inputView, passBindGroup)
+    } else if (!pass.bindGroupCache.has(inputView)) {
       pass.bindGroupCache.set(inputView, passBindGroup)
     }
-    const ppPass = encoder.beginRenderPass({
-      colorAttachments: [{ view: passTarget, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" }],
-    })
+    const colorAttachments: GPURenderPassColorAttachment[] = [
+      { view: passTarget, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
+    ]
+    if (isTaa && this.userTaaHistoryViews[1 - parity]) {
+      colorAttachments.push({ view: this.userTaaHistoryViews[1 - parity]!, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" })
+    }
+    const ppPass = encoder.beginRenderPass({ colorAttachments })
     ppPass.setPipeline(pass.pipeline)
     ppPass.setBindGroup(0, passBindGroup)
     ppPass.draw(6)
     ppPass.end()
     this.statDraws++
     this.statTriangles += 2
+    if (isTaa) {
+      this.userTaaHistoryIndex = 1 - parity
+      this.userTaaHistoryValid = true
+    }
   }
 
   /** One fidelity fullscreen pass. Descriptors and bind groups are reused; nothing is allocated on cache hits. */
@@ -2069,14 +2105,28 @@ export class WebGPUAdapter implements RenderAdapter {
         out[3] = n(u.bias ?? u.u_bias, 0.025)
         break
       case "dof":
-        out[0] = n(u.focalDistance ?? u.u_focalDistance, 5.0)
+        out[0] = n(u.focalDistance ?? u.u_focalDistance, 4.0)
         out[1] = n(u.aperture ?? u.u_aperture, 0.05)
-        out[2] = n(u.maxBlur ?? u.u_maxBlur, 1.0)
+        out[2] = n(u.maxBlur ?? u.u_maxBlur, 16.0)
+        {
+          const bs = (u as Record<string, unknown>).bokehShape ?? (u as Record<string, unknown>).u_bokehShape
+          out[3] = bs === "hexagon" ? 1 : bs === "octagon" ? 2 : bs === "circle" ? 0 : n(bs, 0)
+        }
         break
       case "fxaa":
+        out[0] = 1.0 / (this.canvas?.width || 800)
+        out[1] = 1.0 / (this.canvas?.height || 600)
+        out[2] = n(u.subpix ?? u.u_fxaaQualitySubpix, 0.75)
+        out[3] = n(u.edgeThreshold ?? u.u_fxaaQualityEdgeThreshold, 0.166)
+        out[4] = n(u.edgeThresholdMin ?? u.u_fxaaQualityEdgeThresholdMin, 0.0833)
+        break
       case "taa":
         out[0] = 1.0 / (this.canvas?.width || 800)
         out[1] = 1.0 / (this.canvas?.height || 600)
+        out[2] = n(u.feedbackMin ?? u.u_feedbackMin, 0.88)
+        out[3] = n(u.feedbackMax ?? u.u_feedbackMax, 0.97)
+        out[4] = n(u.motionScale ?? u.u_motionScale, 1.0)
+        out[5] = this.userTaaHistoryValid ? 1.0 : 0.0
         break
       case "ssr":
         out[0] = n(u.maxSteps ?? u.u_maxSteps, 64)
@@ -2087,7 +2137,8 @@ export class WebGPUAdapter implements RenderAdapter {
       default:
         return
     }
-    this.device.queue.writeBuffer(pass.uniformBuffer, 0, out)
+    const payload = (pass.passType === "fxaa" || pass.passType === "taa") ? out : this.ppScratch4
+    this.device.queue.writeBuffer(pass.uniformBuffer, 0, payload)
   }
 
   private rebuildPostProcessPasses(steps: PostProcessStep[]) {
@@ -2122,8 +2173,9 @@ export class WebGPUAdapter implements RenderAdapter {
         }
 
         const shaderModule = this.device.createShaderModule({ code })
+        const uniformSize = (step.pass === "fxaa" || step.pass === "taa") ? 32 : 16
         const uniformBuffer: GPUBuffer | null = withUniforms.includes(step.pass)
-          ? this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+          ? this.device.createBuffer({ size: uniformSize, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
           : null
 
         const entries: GPUBindGroupLayoutEntry[] = [
@@ -2144,10 +2196,13 @@ export class WebGPUAdapter implements RenderAdapter {
         }
         const bindGroupLayout = this.device.createBindGroupLayout({ entries })
         const pipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] })
+        const targets: GPUColorTargetState[] = step.pass === "taa"
+          ? [{ format: this.format }, { format: this.format }]
+          : [{ format: this.format }]
         const pipeline = this.device.createRenderPipeline({
           layout: pipelineLayout,
           vertex: { module: shaderModule, entryPoint: "vertex_main" },
-          fragment: { module: shaderModule, entryPoint: "fragment_main", targets: [{ format: this.format }] },
+          fragment: { module: shaderModule, entryPoint: "fragment_main", targets },
           primitive: { topology: "triangle-list" },
         })
 
@@ -2159,12 +2214,16 @@ export class WebGPUAdapter implements RenderAdapter {
           uniformBuffer,
           uniformValues: { ...step.uniforms },
           bindGroupCache: new Map(),
+          ...(step.pass === "taa" ? { taaParityCache: [new Map(), new Map()] as [Map<GPUTextureView, GPUBindGroup>, Map<GPUTextureView, GPUBindGroup>] } : {}),
         }
-        this.writePostProcessUniforms(pass)
         this.postProcessPasses.push(pass)
       } catch (e) {
         console.error("Failed to compile post-process pass:", step.pass, e)
       }
+    }
+    this.createUserTaaHistory()
+    for (const pass of this.postProcessPasses) {
+      this.writePostProcessUniforms(pass)
     }
   }
 
@@ -2172,8 +2231,13 @@ export class WebGPUAdapter implements RenderAdapter {
     for (const p of this.postProcessPasses) {
       p.uniformBuffer?.destroy()
       p.bindGroupCache?.clear()
+      p.taaParityCache?.[0].clear()
+      p.taaParityCache?.[1].clear()
     }
     this.postProcessPasses = []
+    for (const t of this.userTaaHistory) { try { t?.destroy() } catch {} }
+    this.userTaaHistory = [null, null]; this.userTaaHistoryViews = [null, null]
+    this.userTaaHistoryIndex = 0; this.userTaaHistoryValid = false
   }
 
   private async loadTexture(textureId: string) {
@@ -2275,6 +2339,10 @@ export class WebGPUAdapter implements RenderAdapter {
     this.device.queue.writeBuffer(this.uniformBuffer, field.offset, this.cpuUniformBuffer, field.offset, field.size)
   }
 
+  resetUniformCache() {
+    this.cachedUniformValues.clear()
+  }
+
   updatePostProcessUniform(nodeId: string, name: string, value: number | number[]) {
     if (!this.device) return
     const pass = this.postProcessPasses.find(p => p.id === nodeId || p.passType === nodeId)
@@ -2321,8 +2389,15 @@ export class WebGPUAdapter implements RenderAdapter {
   }
 
   private cleanupDeadResources() {
+    if (this.recoveryTimer !== null) {
+      clearTimeout(this.recoveryTimer)
+      this.recoveryTimer = null
+    }
     this.releaseFidelityResources()
     this.releaseGBuffer()
+    for (const t of this.userTaaHistory) { try { t?.destroy() } catch {} }
+    this.userTaaHistory = [null, null]; this.userTaaHistoryViews = [null, null]
+    this.userTaaHistoryIndex = 0; this.userTaaHistoryValid = false
     this.shadowDepthTex = null; this.shadowDepthView = null
     this.shadowCubeTex = null; this.shadowArrayView = null; this.shadowFaceViews = []
     this.depthTexture = null
@@ -2636,6 +2711,20 @@ export class WebGPUAdapter implements RenderAdapter {
     }
   }
 
+  private createUserTaaHistory() {
+    this.clearUserPassBindGroups()
+    for (const t of this.userTaaHistory) { try { t?.destroy() } catch {} }
+    this.userTaaHistory = [null, null]; this.userTaaHistoryViews = [null, null]
+    this.userTaaHistoryValid = false; this.userTaaHistoryIndex = 0
+    if (!this.device || !this.canvas || !this.postProcessPasses.some(p => p.passType === "taa")) return
+    const w = Math.max(1, this.canvas.width), h = Math.max(1, this.canvas.height)
+    for (let i = 0; i < 2; i++) {
+      const t = this.device.createTexture({ size: [w, h], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, label: "UserTAAHistory" })
+      this.userTaaHistory[i] = t
+      this.userTaaHistoryViews[i] = t.createView()
+    }
+  }
+
   /** Float copy of scene depth for user-chain SSAO/SSR/DoF nodes (they sample depth as texture_2d<f32>). */
   private createUserDepth() {
     this.clearUserPassBindGroups()
@@ -2688,7 +2777,11 @@ export class WebGPUAdapter implements RenderAdapter {
 
   /** User pass bind groups bake in G-buffer / user-depth views: drop them whenever those are (re)created or destroyed. */
   private clearUserPassBindGroups() {
-    for (const p of this.postProcessPasses) p.bindGroupCache?.clear()
+    for (const p of this.postProcessPasses) {
+      p.bindGroupCache?.clear()
+      p.taaParityCache?.[0].clear()
+      p.taaParityCache?.[1].clear()
+    }
   }
 
   private releaseGBuffer() {
@@ -3103,25 +3196,40 @@ export class WebGPUAdapter implements RenderAdapter {
     return null
   }
 
-  private compilePreview(wgsl: string): Promise<{ pipeline: GPURenderPipeline; mode: "mesh" | "quad" | "tri" } | null> {
+  private hasVertexLocation0(wgsl: string): boolean {
+    const fnMatch = /fn\s+vertex_main\s*\(([^)]*)\)/.exec(wgsl)
+    if (!fnMatch) return false
+    const params = fnMatch[1]
+    if (/@location\(\s*0\s*\)/.test(params)) return true
+    const structTypeMatches = params.matchAll(/:\s*([A-Za-z_]\w*)/g)
+    for (const m of structTypeMatches) {
+      const structRe = new RegExp(`struct\\s+${m[1]}\\s*\\{([\\s\\S]*?)\\}`)
+      const sm = structRe.exec(wgsl)
+      if (sm && /@location\(\s*0\s*\)/.test(sm[1])) return true
+    }
+    return false
+  }
+
+  private compilePreview(wgsl: string): Promise<{ pipeline: GPURenderPipeline; mode: "mesh" | "quad" | "tri"; needsVertexBuffer: boolean } | null> {
     const device = this.device
     if (!device) return Promise.resolve(null)
     const mode = /@builtin\(\s*vertex_index\s*\)/.test(wgsl) ? "tri" : /vec4(?:f|<f32>)\s*\(\s*\w+\.position\.xy\s*,/.test(wgsl) ? "quad" : "mesh"
+    const needsVertexBuffer = mode !== "tri" || this.hasVertexLocation0(wgsl)
     return new Promise((resolve) => {
-      this.compileChecked<{ pipeline: GPURenderPipeline; mode: "mesh" | "quad" | "tri" }>(
+      this.compileChecked<{ pipeline: GPURenderPipeline; mode: "mesh" | "quad" | "tri"; needsVertexBuffer: boolean }>(
         (dev) => {
           const module = dev.createShaderModule({ code: wgsl })
           const pipeline = dev.createRenderPipeline({
             layout: "auto",
             vertex: {
               module, entryPoint: "vertex_main",
-              ...(mode !== "tri" ? { buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" as GPUVertexFormat }] }] } : {}),
+              ...(needsVertexBuffer ? { buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" as GPUVertexFormat }] }] } : {}),
             },
             fragment: { module, entryPoint: "fragment_main", targets: [{ format: "rgba8unorm" }] },
             primitive: { topology: "triangle-list", cullMode: "none" },
             ...(mode === "mesh" ? { depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" } } : {}),
           } as GPURenderPipelineDescriptor)
-          return { value: { pipeline, mode }, module }
+          return { value: { pipeline, mode, needsVertexBuffer }, module }
         },
         () => this.device !== device,
         (v) => resolve(v),
@@ -3205,6 +3313,14 @@ export class WebGPUAdapter implements RenderAdapter {
       pass.setPipeline(entry.pipeline)
       pass.setBindGroup(0, bindGroup)
       if (entry.mode === "tri") {
+        if (entry.needsVertexBuffer) {
+          if (!this.previewQuad) {
+            const quad = new Float32Array([-1, -1, 0, 1, -1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1, 1, 0])
+            this.previewQuad = device.createBuffer({ size: quad.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST })
+            device.queue.writeBuffer(this.previewQuad, 0, quad)
+          }
+          pass.setVertexBuffer(0, this.previewQuad)
+        }
         pass.draw(3)
       } else if (entry.mode === "quad") {
         if (!this.previewQuad) {
@@ -3306,6 +3422,9 @@ export class WebGPUAdapter implements RenderAdapter {
     try { this.shadowCubeTex?.destroy() } catch {}
     this.shadowCubeTex = null; this.shadowArrayView = null; this.shadowFaceViews = []
     try { this.device?.destroy() } catch {}
+    this.resetUniformCache()
+    this.appliedSettings = DEFAULT_RENDER_SETTINGS
+    this.lastCustomTextureSrc = undefined
     this.device = null
     this.context = null; this.initialized = false
   }

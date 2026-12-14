@@ -6,6 +6,7 @@ precision highp float;
 uniform mat4 u_mvp;
 uniform vec3 u_color;
 
+#ifndef FRAGMENT
 // Vertex input
 in vec3 a_position;
 
@@ -16,6 +17,7 @@ void main() {
   v_position = a_position;
   gl_Position = u_mvp * vec4(a_position, 1.0);
 }
+#endif
 
 // Fragment shader
 #ifdef FRAGMENT

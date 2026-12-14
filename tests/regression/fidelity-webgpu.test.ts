@@ -1,3 +1,5 @@
+import fs from "node:fs"
+import path from "node:path"
 import { compileNodePreview } from "@/core/nodePreviewCompiler"
 import { TEXTURE_LOADING } from "@/adapters/types"
 import { useProjectStore } from "@/stores/projectStore"
@@ -16,7 +18,7 @@ const settle = (cond: () => boolean) => vi.waitFor(() => { if (!cond()) throw ne
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import { setupE2ETestEnvironment, teardownE2ETestEnvironment } from "../e2e/mocks"
 import { WebGPUAdapter, FIDELITY_PASS_ORDER, GBUFFER_FORMATS } from "@/adapters/webgpu"
-import { DEFAULT_RENDER_SETTINGS } from "@/stores/renderSettingsStore"
+import { DEFAULT_RENDER_SETTINGS, RENDER_SETTINGS_STORAGE_KEY, useRenderSettingsStore } from "@/stores/renderSettingsStore"
 import type { RenderSettings } from "@/adapters/types"
 import { setPerspectiveMatrixWebGPU } from "@/adapters/math"
 import defaultShader from "../../src/shaders/default.wgsl?raw"
@@ -560,6 +562,117 @@ describe("WebGPU fidelity layer (fleet w4)", () => {
       await settle(() => a.previewTextures.get("tex1")?.version === "blob:tex-2")
       expect(a.previewTexFailed.has("tex1")).toBe(false)
       err.mockRestore()
+    })
+  })
+
+  describe("renderSettingsStore persistence and shader parity / Naga WGSL validation", () => {
+    it("persists and recovers renderSettingsStore cleanly across localStorage reloads", async () => {
+      const origWindow = (globalThis as any).window
+      const mem = new Map<string, string>()
+      const mockLocalStorage = {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => { mem.set(k, String(v)) },
+        removeItem: (k: string) => { mem.delete(k) },
+        clear: () => { mem.clear() },
+      }
+      ;(globalThis as any).window = { ...(origWindow ?? {}), localStorage: mockLocalStorage }
+
+      try {
+        useRenderSettingsStore.getState().reset()
+        useRenderSettingsStore.getState().setRenderMode("deferred")
+        useRenderSettingsStore.getState().setAntiAliasing("taa")
+        useRenderSettingsStore.getState().updateSection("ssr", { enabled: true, maxSteps: 96 })
+
+        const raw = mem.get(RENDER_SETTINGS_STORAGE_KEY)
+        expect(raw).toBeTruthy()
+        const saved = JSON.parse(raw!)
+        expect(saved.state.settings.renderMode).toBe("deferred")
+        expect(saved.state.settings.antiAliasing).toBe("taa")
+        expect(saved.state.settings.ssr.maxSteps).toBe(96)
+
+        // Reset in memory, restore saved snapshot as if reloading browser, then rehydrate
+        useRenderSettingsStore.getState().reset()
+        mem.set(RENDER_SETTINGS_STORAGE_KEY, raw!)
+        await useRenderSettingsStore.persist.rehydrate()
+        expect(useRenderSettingsStore.getState().settings.renderMode).toBe("deferred")
+        expect(useRenderSettingsStore.getState().settings.ssr.maxSteps).toBe(96)
+
+        // Partial/corrupt stored JSON falls back safely without dropping nested defaults
+        mem.set(RENDER_SETTINGS_STORAGE_KEY, JSON.stringify({ state: { settings: { renderMode: "invalid", ssr: { enabled: true } } }, version: 0 }))
+        await useRenderSettingsStore.persist.rehydrate()
+        const recovered = useRenderSettingsStore.getState().settings
+        expect(recovered.renderMode).toBe("forward")
+        expect(recovered.ssr.enabled).toBe(true)
+        expect(recovered.ssr.maxSteps).toBe(DEFAULT_RENDER_SETTINGS.ssr.maxSteps)
+      } finally {
+        useRenderSettingsStore.getState().reset()
+        ;(globalThis as any).window = origWindow
+      }
+    })
+
+    it("passes Naga WASM transpilation on all modified WGSL shaders and maintains parity/safety invariants", async () => {
+      const root = path.resolve(__dirname, "../..")
+      const wasmMod: any = await import("../../src/wasm/pkg/shaderstudio_wasm.js")
+      await wasmMod.default({ module_or_path: fs.readFileSync(path.join(root, "src/wasm/pkg/shaderstudio_wasm_bg.wasm")) })
+
+      const common = fs.readFileSync(path.join(root, "src/shaders/fidelity/common.wgsl"), "utf8")
+      const wgslChecks: Array<[string, string, Array<"hlsl" | "glsl">]> = [
+        ["skybox.wgsl", fs.readFileSync(path.join(root, "src/shaders/skybox.wgsl"), "utf8"), ["hlsl", "glsl"]],
+        ["compute/audio_vortex.wgsl", fs.readFileSync(path.join(root, "src/shaders/compute/audio_vortex.wgsl"), "utf8"), ["hlsl"]],
+        ["compute/galaxy.wgsl", fs.readFileSync(path.join(root, "src/shaders/compute/galaxy.wgsl"), "utf8"), ["hlsl"]],
+        ["compute/curl_noise.wgsl", fs.readFileSync(path.join(root, "src/shaders/compute/curl_noise.wgsl"), "utf8"), ["hlsl"]],
+        ["compute/boids.wgsl", fs.readFileSync(path.join(root, "src/shaders/compute/boids.wgsl"), "utf8"), ["hlsl"]],
+        ["compute/particle_render.wgsl", fs.readFileSync(path.join(root, "src/shaders/compute/particle_render.wgsl"), "utf8"), ["hlsl", "glsl"]],
+        ["fidelity/sky.wgsl", fs.readFileSync(path.join(root, "src/shaders/fidelity/sky.wgsl"), "utf8"), ["hlsl", "glsl"]],
+        ["fidelity/gbuffer.wgsl", fs.readFileSync(path.join(root, "src/shaders/fidelity/gbuffer.wgsl"), "utf8"), ["hlsl", "glsl"]],
+        ["fidelity/taa.wgsl", `${common}\n${fs.readFileSync(path.join(root, "src/shaders/fidelity/taa.wgsl"), "utf8")}`, ["hlsl", "glsl"]],
+        ["fidelity/deferred_lighting.wgsl", `${common}\n${fs.readFileSync(path.join(root, "src/shaders/fidelity/deferred_lighting.wgsl"), "utf8")}`, ["hlsl"]],
+        ["fidelity/ssr.wgsl", `${common}\n${fs.readFileSync(path.join(root, "src/shaders/fidelity/ssr.wgsl"), "utf8")}`, ["hlsl"]],
+      ]
+
+      for (const [label, source, targets] of wgslChecks) {
+        for (const target of targets) {
+          const out = wasmMod.transpile_wgsl_wasm(source, target, null)
+          expect(out?.error, `${label} (${target})`).toBeFalsy()
+          expect(typeof out?.code, `${label} (${target})`).toBe("string")
+          expect(out.code.length, `${label} (${target})`).toBeGreaterThan(20)
+        }
+      }
+
+      // GLSL / WGSL asset parity and WGSL safety checks
+      const defaultGlsl = fs.readFileSync(path.join(root, "src/shaders/default.glsl"), "utf8")
+      expect(defaultGlsl).toContain("#ifndef FRAGMENT")
+      expect(defaultGlsl).toContain("#ifdef FRAGMENT")
+
+      const skyboxFrag = fs.readFileSync(path.join(root, "src/shaders/skybox.frag"), "utf8")
+      expect(skyboxFrag).toContain("float v = phi / PI;")
+      expect(skyboxFrag).not.toContain("1.0 - (phi / PI)")
+
+      const spectrumFrag = fs.readFileSync(path.join(root, "src/shaders/audio/audio_spectrum.frag"), "utf8")
+      const tunnelFrag = fs.readFileSync(path.join(root, "src/shaders/audio/audio_tunnel.frag"), "utf8")
+      expect(spectrumFrag).toContain("vec2 uv = v_position.xy;")
+      expect(spectrumFrag).not.toContain("uniform mat4 u_mvp")
+      expect(spectrumFrag).not.toContain("uniform float u_audio_level")
+      expect(tunnelFrag).toContain("vec2 uv = v_position.xy;")
+      expect(tunnelFrag).not.toContain("uniform mat4 u_mvp")
+      expect(tunnelFrag).not.toContain("uniform float u_audio_level")
+
+      const particleRender = fs.readFileSync(path.join(root, "src/shaders/compute/particle_render.wgsl"), "utf8")
+      expect(particleRender).toContain("var<private> QUAD_POS")
+      expect(particleRender).not.toMatch(/^\s*const\s+QUAD_POS/m)
+
+      const taaSrc = fs.readFileSync(path.join(root, "src/shaders/fidelity/taa.wgsl"), "utf8")
+      expect(taaSrc).toContain("aux2Tex")
+      expect(taaSrc).toContain("inBounds")
+
+      const gbufSrc = fs.readFileSync(path.join(root, "src/shaders/fidelity/gbuffer.wgsl"), "utf8")
+      expect(gbufSrc).toContain("abs(in.prev.w)")
+
+      const skySrc = fs.readFileSync(path.join(root, "src/shaders/fidelity/sky.wgsl"), "utf8")
+      expect(skySrc).toContain("acos(min(c, 1.0))")
+
+      const defLightSrc = fs.readFileSync(path.join(root, "src/shaders/fidelity/deferred_lighting.wgsl"), "utf8")
+      expect(defLightSrc).toContain("(col + albedo.rgb * hemi) * max(fx.lightColor.w, 0.0)")
     })
   })
 })

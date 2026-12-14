@@ -28,6 +28,14 @@ fn hash33(p: vec3<f32>) -> vec3<f32> {
   return fract(sin(q) * 43758.5453123) * 2.0 - 1.0;
 }
 
+fn safeNormalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let lenSq = dot(v, v);
+  if (lenSq > 1.0e-12) {
+    return v * inverseSqrt(lenSq);
+  }
+  return fallback;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let index = global_id.x;
@@ -43,10 +51,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let goal = vec3<f32>(sin(t * 1.3) * 1.8, sin(t * 0.7) * 0.9, cos(t) * 1.8);
   let toGoal = goal - p.position;
   let goalDist = length(toGoal);
-  let goalForce = normalize(toGoal) * min(goalDist, 3.0) * params.strength * 2.0;
+  let goalForce = safeNormalize(toGoal, vec3<f32>(0.0)) * min(goalDist, 3.0) * params.strength * 2.0;
 
   // Swarm pseudo-separation based on nearby sample in array
-  let neighborIdx = (index + 7u) % u32(params.particleCount);
+  let neighborIdx = (index + 7u) % max(1u, u32(params.particleCount));
   let neighbor = particles[neighborIdx];
   let diff = p.position - neighbor.position;
   let dist = length(diff);

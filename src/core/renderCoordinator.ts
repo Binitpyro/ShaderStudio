@@ -78,13 +78,45 @@ export class RenderCoordinator {
   private inFrame = false
   private dirtyFrames = 0
   private continuousKeys = new Set<string>()
-  private captureQueue: Array<{ resolve: (b: Blob) => void; reject: (e: Error) => void }> = []
+  private captureQueue: Array<{ resolve: (b: Blob) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = []
 
   // Virtual Playback Clock (Decoupled from wall-clock performance.now())
   private playbackTime = 0.0 // in seconds
   private isPlaying = true
   private playbackSpeed = 1.0
   private singleFrameRenderCount = 0
+
+  private isDocumentHidden = false
+  private visibilityListenerAttached = false
+
+  constructor() {
+    this.initVisibilityListener()
+  }
+
+  private initVisibilityListener(): void {
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function" && !this.visibilityListenerAttached) {
+      this.isDocumentHidden = Boolean(document.hidden)
+      document.addEventListener("visibilitychange", this.handleVisibilityChange)
+      this.visibilityListenerAttached = true
+    }
+  }
+
+  private handleVisibilityChange = (): void => {
+    if (typeof document === "undefined") return
+    this.isDocumentHidden = Boolean(document.hidden)
+    if (this.isDocumentHidden) {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId)
+        this.rafId = null
+      }
+    } else {
+      this.lastTime = 0
+      this.resumedFromIdle = true
+      if (this.isRunning && this.needsFrame()) {
+        this.scheduleTick()
+      }
+    }
+  }
 
   /**
    * Mounts `adapter` and makes this coordinator its sole loop driver.
@@ -225,7 +257,7 @@ export class RenderCoordinator {
   requestRender(): void {
     if (this.inFrame) return // changes made during a frame (hooks) are consumed by that frame's draw
     this.dirtyFrames = ON_DEMAND_FRAMES
-    if (this.isRunning && this.rafId === null) this.scheduleTick()
+    if (this.isRunning && this.rafId === null && !this.isDocumentHidden) this.scheduleTick()
   }
 
   /** Keeps the loop drawing every frame even when paused (e.g. live audio modulation). */
@@ -242,9 +274,22 @@ export class RenderCoordinator {
    * Resolves with a PNG of the NEXT drawn frame, captured immediately after the draw call in the
    * same task. WebGL2/Three lack preserveDrawingBuffer, so capturing outside the loop is blank.
    */
-  captureNextFrame(): Promise<Blob> {
+  captureNextFrame(timeoutMs = 4000): Promise<Blob> {
+    const docHidden = typeof document !== "undefined" && Boolean(document.hidden)
+    if (this.isDocumentHidden || docHidden) {
+      return Promise.reject(new Error("Frame capture failed: document is hidden"))
+    }
     return new Promise<Blob>((resolve, reject) => {
-      this.captureQueue.push({ resolve, reject })
+      const entry: { resolve: (b: Blob) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> } = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const idx = this.captureQueue.indexOf(entry)
+          if (idx !== -1) this.captureQueue.splice(idx, 1)
+          reject(new Error(`Frame capture timed out after ${timeoutMs}ms`))
+        }, Math.max(1, timeoutMs)),
+      }
+      this.captureQueue.push(entry)
       if (this.isRunning) this.requestRender()
       else this.renderImmediate()
     })
@@ -254,6 +299,7 @@ export class RenderCoordinator {
     if (this.captureQueue.length === 0) return
     const pending = this.captureQueue
     this.captureQueue = []
+    for (const p of pending) clearTimeout(p.timer)
     // toBlob snapshots the canvas synchronously, i.e. before the drawing buffer is cleared.
     void viewportCapture.captureBlob().then(
       (blob) => {
@@ -269,6 +315,7 @@ export class RenderCoordinator {
   }
 
   private needsFrame(): boolean {
+    if (this.isDocumentHidden) return false
     return this.isPlaying || this.dirtyFrames > 0 || this.continuousKeys.size > 0 || this.captureQueue.length > 0
   }
 
@@ -358,6 +405,7 @@ export class RenderCoordinator {
   }
 
   start(): void {
+    this.initVisibilityListener()
     if (this.isRunning && this.rafId !== null) return
     this.isRunning = true
     this.lastTime = performance.now()
@@ -374,7 +422,7 @@ export class RenderCoordinator {
   }
 
   private scheduleTick(): void {
-    if (!this.isRunning || this.rafId !== null) return
+    if (!this.isRunning || this.rafId !== null || this.isDocumentHidden) return
     this.rafId = requestAnimationFrame(this.onRaf)
   }
 
@@ -513,6 +561,26 @@ export class RenderCoordinator {
 
   getIsRunning(): boolean {
     return this.isRunning
+  }
+
+  getIsDocumentHidden(): boolean {
+    return this.isDocumentHidden
+  }
+
+  dispose(): void {
+    this.stop()
+    if (this.captureQueue.length > 0) {
+      const pending = this.captureQueue
+      this.captureQueue = []
+      for (const p of pending) {
+        clearTimeout(p.timer)
+        p.reject(new Error("Frame capture failed: coordinator disposed"))
+      }
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function" && this.visibilityListenerAttached) {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange)
+      this.visibilityListenerAttached = false
+    }
   }
 }
 

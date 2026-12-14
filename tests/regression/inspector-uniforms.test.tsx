@@ -293,11 +293,11 @@ describe("reset", () => {
 })
 
 describe("search, fallback, audio bind, textures", () => {
-  it("falls back to u_color when no uniforms exist", () => {
+  it("does not inject a phantom u_color when no uniforms exist", () => {
     setUniforms([])
     render(<UniformsSection />)
-    expect(screen.getByText("u_color")).toBeTruthy()
-    expect(screen.getByText("vec3f color")).toBeTruthy()
+    expect(screen.queryByText("u_color")).toBeNull()
+    expect(screen.getByText("No uniforms declared in this shader.")).toBeTruthy()
   })
 
   it("filters by substring and is safe with regex metacharacters", () => {

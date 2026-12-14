@@ -252,6 +252,7 @@ export interface RenderAdapter {
   setRenderQueue(queue: RenderQueue | null): void
   recompileShader(source: string): void
   updateUniform(name: string, value: UniformValue): void
+  resetUniformCache?(): void
   resize(width: number, height: number, dpr?: number): void
   setResolutionScale?(scale: 0.5 | 1 | 2 | "native"): void
   dispose(): void

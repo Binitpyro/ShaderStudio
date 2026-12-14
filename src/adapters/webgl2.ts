@@ -240,7 +240,8 @@ export class WebGL2Adapter implements RenderAdapter {
   private rotMatrix = new Float32Array(16)
 
   private mvpMatrix = new Float32Array(16)
-  private colorBuffer = new Float32Array(3)
+  private colorBuffer = new Float32Array([0.4, 0.6, 0.9, 1.0])
+  private colorBuffer3 = this.colorBuffer.subarray(0, 3)
   // Scratch buffers so applyUniform never allocates
   private scratch2 = new Float32Array(2)
   private scratch3 = new Float32Array(3)
@@ -352,6 +353,7 @@ export class WebGL2Adapter implements RenderAdapter {
   private quadBuffer: WebGLBuffer | null = null
 
   private uniformLocations = new Map<string, WebGLUniformLocation | null>()
+  private uniformTypes = new Map<string, number>()
   private uniformValues = new Map<string, UniformValue>()
   private authoritativeUniforms = new Map<string, UniformValue>()
   private uniformsDirty = true
@@ -519,7 +521,7 @@ export class WebGL2Adapter implements RenderAdapter {
     this.lastCustomTextureSrc = undefined
     this.audioMirrorValid = false
     this.mvpLocation = this.colorLocation = null
-    this.uniformLocations.clear(); this.resolvedLocs.clear(); this.skyboxUniformLocations.clear()
+    this.uniformLocations.clear(); this.uniformTypes.clear(); this.resolvedLocs.clear(); this.skyboxUniformLocations.clear()
     this.uniformsDirty = true
   }
 
@@ -581,23 +583,27 @@ export class WebGL2Adapter implements RenderAdapter {
       const response = await fetch(resource.src)
       const blob = await response.blob()
       const bitmap = await createImageBitmap(blob)
-      // Stale: context lost/disposed meanwhile, or the texture left the graph while loading.
-      if (!this.gl || !this.initialized || gen !== this.ctxGen || this.loadedTextures.has(textureId)) return
-      if (!this.isTextureReferenced(textureId)) return
+      try {
+        // Stale: context lost/disposed meanwhile, or the texture left the graph while loading.
+        if (!this.gl || !this.initialized || gen !== this.ctxGen || this.loadedTextures.has(textureId)) return
+        if (!this.isTextureReferenced(textureId)) return
 
-      const gl = this.gl
-      const tex = gl.createTexture()
-      if (!tex) return
-      gl.bindTexture(gl.TEXTURE_2D, tex)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-      gl.bindTexture(gl.TEXTURE_2D, null)
+        const gl = this.gl
+        const tex = gl.createTexture()
+        if (!tex) return
+        gl.bindTexture(gl.TEXTURE_2D, tex)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+        gl.bindTexture(gl.TEXTURE_2D, null)
 
-      this.loadedTextures.set(textureId, tex)
-      renderCoordinator.requestRender()
+        this.loadedTextures.set(textureId, tex)
+        renderCoordinator.requestRender()
+      } finally {
+        if ("close" in bitmap && typeof (bitmap as any).close === "function") (bitmap as any).close()
+      }
     } catch (e) {
       if (this.initialized) console.error("Failed to load texture in WebGL2:", e)
     }
@@ -624,6 +630,7 @@ export class WebGL2Adapter implements RenderAdapter {
   private cacheUniformLocations() {
     if (!this.gl || !this.program) return
     this.uniformLocations.clear()
+    this.uniformTypes.clear()
     this.resolvedLocs.clear()
     const count = this.gl.getProgramParameter(this.program, this.gl.ACTIVE_UNIFORMS)
     for (let i = 0; i < count; i++) {
@@ -631,8 +638,11 @@ export class WebGL2Adapter implements RenderAdapter {
       if (!info) continue
       const loc = this.gl.getUniformLocation(this.program, info.name)
       this.uniformLocations.set(info.name, loc)
+      this.uniformTypes.set(info.name, info.type)
       if (info.name.endsWith("[0]")) {
-        this.uniformLocations.set(info.name.slice(0, -3), loc)
+        const base = info.name.slice(0, -3)
+        this.uniformLocations.set(base, loc)
+        this.uniformTypes.set(base, info.type)
       }
     }
   }
@@ -685,26 +695,50 @@ export class WebGL2Adapter implements RenderAdapter {
 
   private fillScratch(dst: Float32Array, value: unknown, defaults: ArrayLike<number>): Float32Array {
     const arr = Array.isArray(value) || value instanceof Float32Array ? (value as ArrayLike<number>) : null
-    const isMatrix = dst.length === 4 || dst.length === 9 || dst.length === 16
+    const isMatrix = dst === this.scratchM2 || dst === this.scratchM3 || dst === this.scratchM4
     if (isMatrix && arr && arr.length !== dst.length) { for (let i = 0; i < dst.length; i++) dst[i] = defaults[i]; return dst }
     for (let i = 0; i < dst.length; i++) dst[i] = arr?.[i] ?? defaults[i] ?? 0
     return dst
   }
 
-  private applyUniform(loc: WebGLUniformLocation, val: UniformValue) {
+  private getUniformType(name: string): number | undefined {
+    const direct = this.uniformTypes.get(name)
+    if (direct !== undefined) return direct
+    const prefixed = this.uniformTypes.get("u_" + name)
+    if (prefixed !== undefined) return prefixed
+    if (name.startsWith("u_")) return this.uniformTypes.get(name.slice(2))
+    return undefined
+  }
+
+  private applyUniform(loc: WebGLUniformLocation, val: UniformValue, name?: string) {
     const gl = this.gl
     if (!gl) return
     const v = val.value as unknown
+    const activeType = name ? this.getUniformType(name) : undefined
+    const GL_FLOAT_VEC3 = gl.FLOAT_VEC3 ?? 0x8b51
+    const GL_FLOAT_VEC4 = gl.FLOAT_VEC4 ?? 0x8b52
     switch (val.type) {
       case "mat4": gl.uniformMatrix4fv(loc, false, this.fillScratch(this.scratchM4, v, IDENTITY4)); break
       case "mat3": gl.uniformMatrix3fv(loc, false, this.fillScratch(this.scratchM3, v, IDENTITY3)); break
       case "mat2": gl.uniformMatrix2fv(loc, false, this.fillScratch(this.scratchM2, v, IDENTITY2)); break
-      case "vec4": gl.uniform4fv(loc, this.fillScratch(this.scratch4, v, ZERO4)); break
-      case "vec3": gl.uniform3fv(loc, this.fillScratch(this.scratch3, v, ZERO4)); break
+      case "vec4":
+        if (activeType === GL_FLOAT_VEC3) gl.uniform3fv(loc, this.fillScratch(this.scratch3, v, ZERO4))
+        else gl.uniform4fv(loc, this.fillScratch(this.scratch4, v, ZERO4))
+        break
+      case "vec3":
+        if (activeType === GL_FLOAT_VEC4) gl.uniform4fv(loc, this.fillScratch(this.scratch4, v, COLOR4))
+        else gl.uniform3fv(loc, this.fillScratch(this.scratch3, v, ZERO4))
+        break
       case "color": {
-        const len = Array.isArray(v) || v instanceof Float32Array ? (v as ArrayLike<number>).length : 3
-        if (len >= 4) gl.uniform4fv(loc, this.fillScratch(this.scratch4, v, COLOR4))
-        else gl.uniform3fv(loc, this.fillScratch(this.scratch3, v, COLOR4))
+        if (activeType === GL_FLOAT_VEC4) {
+          gl.uniform4fv(loc, this.fillScratch(this.scratch4, v, COLOR4))
+        } else if (activeType === GL_FLOAT_VEC3) {
+          gl.uniform3fv(loc, this.fillScratch(this.scratch3, v, COLOR4))
+        } else {
+          const len = Array.isArray(v) || v instanceof Float32Array ? (v as ArrayLike<number>).length : 3
+          if (len >= 4) gl.uniform4fv(loc, this.fillScratch(this.scratch4, v, COLOR4))
+          else gl.uniform3fv(loc, this.fillScratch(this.scratch3, v, COLOR4))
+        }
         break
       }
       case "vec2": gl.uniform2fv(loc, this.fillScratch(this.scratch2, v, ZERO4)); break
@@ -1011,13 +1045,21 @@ export class WebGL2Adapter implements RenderAdapter {
     this.uniformValues.set(name, value)
     this.authoritativeUniforms.delete(alt)
     this.authoritativeUniforms.set(name, value)
+    if (name === "u_color" || name === "color") this.resolveColor()
     if (this.gl && this.program) {
       this.gl.useProgram(this.program)
       const loc = this.findUniformLoc(name)
       if (loc) {
-        this.applyUniform(loc, value)
+        this.applyUniform(loc, value, name)
       }
     }
+  }
+
+  resetUniformCache() {
+    this.uniformValues.clear()
+    this.authoritativeUniforms.clear()
+    this.lastStoreValues = null
+    this.uniformsDirty = true
   }
 
   private syncAuthoritativeUniforms(storeValues: Record<string, UniformValue>) {
@@ -1104,8 +1146,11 @@ export class WebGL2Adapter implements RenderAdapter {
   /** Albedo colour shared by every built-in program (mirrors what the default fragment shader draws). */
   private resolveColor() {
     const v = (this.authoritativeUniforms.get("u_color") ?? this.authoritativeUniforms.get("color"))?.value
-    const c = Array.isArray(v) ? (v as number[]) : null
-    this.colorBuffer[0] = c?.[0] ?? 0.4; this.colorBuffer[1] = c?.[1] ?? 0.6; this.colorBuffer[2] = c?.[2] ?? 0.9
+    const c = Array.isArray(v) || v instanceof Float32Array ? (v as ArrayLike<number>) : null
+    this.colorBuffer[0] = c?.[0] ?? 0.4
+    this.colorBuffer[1] = c?.[1] ?? 0.6
+    this.colorBuffer[2] = c?.[2] ?? 0.9
+    this.colorBuffer[3] = c && c.length >= 4 ? (c[3] ?? 1.0) : 1.0
   }
 
   private drawQuad() {
@@ -1820,11 +1865,14 @@ export class WebGL2Adapter implements RenderAdapter {
     if (fl.projMatrix) gl.uniformMatrix4fv(fl.projMatrix, false, this.projMatrix)
 
     if (this.uniformsDirty) {
-      if (this.colorLocation) gl.uniform3fv(this.colorLocation, this.colorBuffer)
+      if (this.colorLocation && !this.authoritativeUniforms.has("u_color") && !this.authoritativeUniforms.has("color")) {
+        const GL_FLOAT_VEC4 = gl.FLOAT_VEC4 ?? 0x8b52
+        const colorType = this.getUniformType("u_color") ?? this.getUniformType("color")
+        if (colorType === GL_FLOAT_VEC4) gl.uniform4fv(this.colorLocation, this.colorBuffer)
+        else gl.uniform3fv(this.colorLocation, this.colorBuffer3)
+      }
       for (const [name, val] of this.authoritativeUniforms.entries()) {
         if (
-          name === "color" ||
-          name === "u_color" ||
           name === "u_mvp" ||
           name === "mvp" ||
           name === "time" ||
@@ -1840,7 +1888,7 @@ export class WebGL2Adapter implements RenderAdapter {
         )
           continue
         const loc = this.findUniformLoc(name)
-        if (loc) this.applyUniform(loc, val)
+        if (loc) this.applyUniform(loc, val, name)
       }
       this.uniformsDirty = false
     }
@@ -1863,7 +1911,7 @@ export class WebGL2Adapter implements RenderAdapter {
       const qTex = this.queueTextures[i]
       const tex = this.loadedTextures.get(qTex.id) || this.defaultTexture
       if (tex) {
-        const unit = qTex.binding ?? activeUnit
+        const unit = activeUnit++
         gl.activeTexture(gl.TEXTURE0 + unit)
         gl.bindTexture(gl.TEXTURE_2D, tex)
         const loc = this.findUniformLoc(qTex.name) || this.findUniformLoc("u_texture")
@@ -2031,24 +2079,28 @@ export class WebGL2Adapter implements RenderAdapter {
       if (!res.ok) return
       const blob = await res.blob()
       const bitmap = await createImageBitmap(blob)
-      if (!this.gl || !this.initialized || gen !== this.ctxGen) return
-      if (expectedPreset && this.currentEnvPreset !== expectedPreset) return
+      try {
+        if (!this.gl || !this.initialized || gen !== this.ctxGen) return
+        if (expectedPreset && this.currentEnvPreset !== expectedPreset) return
 
-      const gl = this.gl
-      if (this.envTexture) {
-        gl.deleteTexture(this.envTexture)
-        this.envTexture = null
-      }
-      const tex = gl.createTexture()
-      if (tex) {
-        gl.bindTexture(gl.TEXTURE_2D, tex)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        this.envTexture = tex
-        renderCoordinator.requestRender()
+        const gl = this.gl
+        if (this.envTexture) {
+          gl.deleteTexture(this.envTexture)
+          this.envTexture = null
+        }
+        const tex = gl.createTexture()
+        if (tex) {
+          gl.bindTexture(gl.TEXTURE_2D, tex)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+          this.envTexture = tex
+          renderCoordinator.requestRender()
+        }
+      } finally {
+        if ("close" in bitmap && typeof (bitmap as any).close === "function") (bitmap as any).close()
       }
     } catch {
       // Safe fallback for offline or headless tests
@@ -2624,10 +2676,8 @@ export class WebGL2Adapter implements RenderAdapter {
     this.lastQueue = null
     this.userVert = this.userFrag = null
     this.initialized = false; this.gl = null; this.canvas = null
-    this.uniformValues.clear()
-    this.authoritativeUniforms.clear()
-    this.lastStoreValues = null
-    this.uniformsDirty = true
+    this.lastApplied = null
+    this.resetUniformCache()
   }
 }
 

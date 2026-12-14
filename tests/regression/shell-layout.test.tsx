@@ -7,7 +7,7 @@ import { useTransportStore } from "@/stores/transportStore"
 import { useProjectStore } from "@/stores/projectStore"
 import { SHADER_TEMPLATES } from "@/core/templates"
 
-const mounts = vi.hoisted(() => ({ viewport: 0, editor: 0, graph: 0 }))
+const mounts = vi.hoisted(() => ({ viewport: 0, editor: 0, graph: 0, throwCopilot: false, throwParam: false }))
 
 vi.mock("@/components/Viewport", async () => {
   const React = await import("react")
@@ -43,14 +43,27 @@ vi.mock("@/components/NodeGraph", async () => {
     },
   }
 })
-vi.mock("@/components/ParameterPanel", () => ({ ParameterPanel: () => <div data-testid="mock-parameter-panel" /> }))
+vi.mock("@/components/ParameterPanel", () => ({
+  ParameterPanel: () => {
+    if (mounts.throwParam) throw new Error("Simulated parameter crash")
+    return <div data-testid="mock-parameter-panel" />
+  },
+}))
 vi.mock("@/components/ProjectPanel", () => ({ ProjectPanel: () => <div /> }))
+vi.mock("@/components/sidebars/AICopilotSidebar", () => ({
+  AICopilotSidebar: () => {
+    if (mounts.throwCopilot) throw new Error("Simulated copilot sidebar crash")
+    return <div data-testid="mock-copilot-sidebar" />
+  },
+}))
 vi.mock("@/components/FileImporter", () => ({ FileImporter: () => <div /> }))
 vi.mock("@/components/layout/ConsoleDrawer", () => ({ ConsoleDrawer: () => <div data-testid="console-drawer" /> }))
 
 import { WorkspaceLayout } from "@/components/layout/WorkspaceLayout"
 import { Toolbar } from "@/components/Toolbar"
 import { TemplatesSidebar } from "@/components/sidebars/TemplatesSidebar"
+import { BottomTimelineDrawer } from "@/components/layout/BottomTimelineDrawer"
+import { StatusBar } from "@/components/layout/StatusBar"
 
 const st = () => useLayoutStore.getState()
 const reset = () =>
@@ -163,23 +176,56 @@ describe("shell: keyboard shortcuts", () => {
     expect(st().isConsoleOpen).toBe(false)
   })
 
-  it("Space toggles playback outside inputs, editor and graph, and never inside them", () => {
+  it("Space toggles playback once (no double-trigger with Toolbar+WorkspaceLayout) and skips inputs, interactive controls, editor, and graph", () => {
     render(
       <>
         <Toolbar />
+        <WorkspaceLayout />
         <input data-testid="field" />
+        <select data-testid="sel"><option value="a">a</option></select>
+        <div contentEditable suppressContentEditableWarning data-testid="editable" />
+        <button type="button" data-testid="plain-btn">Btn</button>
+        <div role="switch" aria-checked="false" tabIndex={0} data-testid="role-switch" />
+        <div role="slider" aria-valuenow={0} tabIndex={0} data-testid="role-slider" />
+        <div role="tab" tabIndex={0} data-testid="role-tab" />
+        <div role="radio" tabIndex={0} data-testid="role-radio" />
         <div className="react-flow">
-          <button data-testid="graph-btn" />
+          <div data-testid="graph-canvas" tabIndex={0} />
+        </div>
+        <div data-node-graph>
+          <div data-testid="graph-node-area" tabIndex={0} />
         </div>
         <div className="monaco-editor">
           <textarea data-testid="mon" />
         </div>
       </>,
     )
+    // Single press toggles once from true -> false (never double-triggered back to true)
     fireEvent.keyDown(document.body, { code: "Space" })
     expect(useTransportStore.getState().isPlaying).toBe(false)
-    for (const id of ["field", "graph-btn", "mon"]) fireEvent.keyDown(screen.getByTestId(id), { code: "Space" })
+
+    // Repeat keydown does not stutter-toggle
+    fireEvent.keyDown(document.body, { code: "Space", repeat: true })
     expect(useTransportStore.getState().isPlaying).toBe(false)
+
+    // Inputs, interactive controls, Monaco, and node graph never toggle playback
+    for (const id of [
+      "field",
+      "sel",
+      "editable",
+      "plain-btn",
+      "role-switch",
+      "role-slider",
+      "role-tab",
+      "role-radio",
+      "graph-canvas",
+      "graph-node-area",
+      "mon",
+    ]) {
+      fireEvent.keyDown(screen.getByTestId(id), { code: "Space" })
+      expect(useTransportStore.getState().isPlaying).toBe(false)
+    }
+
     fireEvent.keyDown(document.body, { code: "Space" })
     expect(useTransportStore.getState().isPlaying).toBe(true)
   })
@@ -247,5 +293,91 @@ describe("shell: persisted layout", () => {
     })
     expect(() => act(() => st().toggleConsole())).not.toThrow()
     spy.mockRestore()
+  })
+})
+
+describe("shell: BottomTimelineDrawer rAF gating & StatusBar", () => {
+  it("gates requestAnimationFrame loop to expanded + playing/audio active and uses valid design tokens", () => {
+    const rafCalls: FrameRequestCallback[] = []
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCalls.push(cb)
+      return rafCalls.length
+    })
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {})
+
+    useTransportStore.setState({ isPlaying: false, isDrawerOpen: false, currentFrame: 0 })
+    useProjectStore.setState({ isAudioPlaying: false })
+
+    const { container, unmount } = render(<BottomTimelineDrawer />)
+    expect(rafSpy).not.toHaveBeenCalled()
+
+    // Expanding while paused & audio stopped must NOT start a continuous rAF loop
+    act(() => useTransportStore.setState({ isDrawerOpen: true }))
+    expect(rafSpy).not.toHaveBeenCalled()
+
+    // Starting playback while expanded starts the rAF loop
+    act(() => useTransportStore.setState({ isPlaying: true }))
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+
+    // Changing currentFrame does NOT tear down and re-create the rAF loop
+    act(() => useTransportStore.setState({ currentFrame: 12 }))
+    expect(cancelSpy).not.toHaveBeenCalled()
+    expect(rafSpy).toHaveBeenCalledTimes(1)
+
+    // Collapsing stops the rAF loop
+    act(() => useTransportStore.setState({ isDrawerOpen: false }))
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    // Re-expand to inspect classes: no nonexistent tokens (bg-surface, text-accent-fg, #101115)
+    act(() => useTransportStore.setState({ isDrawerOpen: true }))
+    const html = container.innerHTML
+    expect(html).not.toContain("bg-surface")
+    expect(html).not.toContain("text-accent-fg")
+    expect(html).not.toContain("#101115")
+
+    unmount()
+    rafSpy.mockRestore()
+    cancelSpy.mockRestore()
+  })
+
+  it("StatusBar omits the dead Auto-compile switch while keeping diagnostics and bridge status", () => {
+    render(<StatusBar />)
+    expect(screen.getByTestId("status-bar")).toBeTruthy()
+    expect(screen.queryByText("Auto-compile")).toBeNull()
+    expect(screen.getByTestId("status-error-count")).toBeTruthy()
+  })
+})
+
+describe("shell: dock ErrorBoundary onReset recovery", () => {
+  beforeEach(() => {
+    reset()
+    mounts.throwCopilot = false
+    mounts.throwParam = false
+    useProjectStore.getState().resetProject()
+  })
+
+  it("SidebarDock and RightInspector recover via Try Again and clear transient selection/compile error", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    useLayoutStore.setState({ activeActivityTab: "copilot", isLeftSidebarOpen: true, isRightInspectorOpen: true })
+    mounts.throwCopilot = true
+    mounts.throwParam = true
+    useProjectStore.setState({ selectedNodeId: "node-crash", lastCompileError: "prior compile error" })
+
+    render(<WorkspaceLayout />)
+    expect(await screen.findByText("Sidebar error")).toBeTruthy()
+    expect(screen.getByText("Parameter panel error")).toBeTruthy()
+
+    mounts.throwCopilot = false
+    mounts.throwParam = false
+    const retryButtons = screen.getAllByRole("button", { name: "Try Again" })
+    expect(retryButtons).toHaveLength(2)
+    fireEvent.click(retryButtons[0])
+    fireEvent.click(retryButtons[1])
+
+    expect(await screen.findByTestId("mock-copilot-sidebar")).toBeTruthy()
+    expect(screen.getByTestId("mock-parameter-panel")).toBeTruthy()
+    expect(useProjectStore.getState().selectedNodeId).toBeNull()
+    expect(useProjectStore.getState().lastCompileError).toBeNull()
+    errSpy.mockRestore()
   })
 })

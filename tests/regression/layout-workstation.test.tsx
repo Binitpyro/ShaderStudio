@@ -12,6 +12,7 @@ import { ActivityBar } from "@/components/layout/ActivityBar"
 import { SidebarDock } from "@/components/layout/SidebarDock"
 import { CenterStage } from "@/components/layout/CenterStage"
 import { ConsoleDrawer } from "@/components/layout/ConsoleDrawer"
+import { sanitizePersistedLayout } from "@/components/layout/usePersistedGroup"
 import { StatusBar } from "@/components/layout/StatusBar"
 import { WorkspaceLayout } from "@/components/layout/WorkspaceLayout"
 
@@ -477,5 +478,59 @@ describe("layout components", () => {
     expect(html).toContain("WGSL")
     expect(html).toContain("Bridge offline")
     expect(html).toContain("Toggle console")
+  })
+
+  it("sanitizePersistedLayout restores trapped 0-size panes on reload unless intentionally collapsed", () => {
+    const baseState = useLayoutStore.getState()
+
+    // Reload always resets transient maximizedPanel -> "none", so 0-size stage panes must recover >= 15%
+    const repairedSplit = sanitizePersistedLayout(
+      "center-split",
+      { "stage-viewport": 100, "stage-editor": 0 },
+      { ...baseState, maximizedPanel: "none" },
+    )!
+    expect(repairedSplit["stage-viewport"]).toBeGreaterThanOrEqual(15)
+    expect(repairedSplit["stage-editor"]).toBeGreaterThanOrEqual(15)
+    expect(repairedSplit["stage-viewport"] + repairedSplit["stage-editor"]).toBeCloseTo(100, 4)
+
+    // When intentionally maximized, 0-size collapsed pane is respected
+    const preservedMax = sanitizePersistedLayout(
+      "center-split",
+      { "stage-viewport": 100, "stage-editor": 0 },
+      { ...baseState, maximizedPanel: "viewport" },
+    )!
+    expect(preservedMax["stage-editor"]).toBe(0)
+
+    // Shell horizontal restores accidental 0-size left-sidebar or inspector when marked open
+    const repairedHoriz = sanitizePersistedLayout(
+      "shell-horizontal",
+      { "left-sidebar": 0, "center-column": 100, "inspector-panel": 0 },
+      { ...baseState, isLeftSidebarOpen: true, isRightInspectorOpen: true },
+    )!
+    expect(repairedHoriz["left-sidebar"]).toBeGreaterThanOrEqual(10)
+    expect(repairedHoriz["center-column"]).toBeGreaterThanOrEqual(30)
+    expect(repairedHoriz["inspector-panel"]).toBeGreaterThanOrEqual(10)
+
+    // Intentionally closed console stays 0; open console with 0 size restores >= 15
+    const closedConsole = sanitizePersistedLayout(
+      "shell-vertical",
+      { "center-stage-panel": 100, "console-drawer-panel": 0 },
+      { ...baseState, isConsoleOpen: false },
+    )!
+    expect(closedConsole["console-drawer-panel"]).toBe(0)
+
+    const openConsole = sanitizePersistedLayout(
+      "shell-vertical",
+      { "center-stage-panel": 100, "console-drawer-panel": 0 },
+      { ...baseState, isConsoleOpen: true },
+    )!
+    expect(openConsole["console-drawer-panel"]).toBeGreaterThanOrEqual(15)
+  })
+
+  it("ConsoleDrawer renders its inner ErrorBoundary container cleanly", () => {
+    useProjectStore.getState().setLastCompileError("ERROR: 0:5: test syntax")
+    const html = renderToStaticMarkup(<ConsoleDrawer />)
+    expect(html).toContain('data-testid="console-drawer"')
+    expect(html).toContain("test syntax")
   })
 })

@@ -377,32 +377,28 @@ describe("Milestone 5 (R5: Performance & Scale) Unit Test Suite", () => {
     })
 
     it("decimates vertex positions Float32Array accurately according to target LOD", () => {
-      // 8 vertices with 3 components (x, y, z) = 24 floats
-      const positions = new Float32Array(24)
-      for (let i = 0; i < 24; i++) positions[i] = i
+      // 8 triangles * 3 vertices * 3 components (x, y, z) = 72 floats
+      const positions = new Float32Array(72)
+      for (let i = 0; i < 72; i++) positions[i] = i
 
       // lod0: exact full copy
       const lod0Buffer = decimateGeometryBuffer(positions, "lod0", 3)
-      expect(lod0Buffer.length).toBe(24)
+      expect(lod0Buffer.length).toBe(72)
       expect(lod0Buffer[0]).toBe(0)
 
-      // lod1: half resolution (step 2) -> 4 vertices * 3 = 12 floats
+      // lod1: half resolution (step 2 triangles) -> 4 triangles * 9 floats = 36 floats
       const lod1Buffer = decimateGeometryBuffer(positions, "lod1", 3)
-      expect(lod1Buffer.length).toBe(12)
-      // Vertex 0: positions[0..2] (0, 1, 2)
-      expect(lod1Buffer[0]).toBe(0)
-      expect(lod1Buffer[1]).toBe(1)
-      expect(lod1Buffer[2]).toBe(2)
-      // Vertex 1: positions[6..8] (6, 7, 8)
-      expect(lod1Buffer[3]).toBe(6)
-      expect(lod1Buffer[4]).toBe(7)
-      expect(lod1Buffer[5]).toBe(8)
+      expect(lod1Buffer.length).toBe(36)
+      // Triangle 0: positions[0..8]
+      expect(Array.from(lod1Buffer.subarray(0, 9))).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8])
+      // Triangle 1 (from source triangle 2): positions[18..26]
+      expect(Array.from(lod1Buffer.subarray(9, 18))).toEqual([18, 19, 20, 21, 22, 23, 24, 25, 26])
 
-      // lod2: quarter resolution (step 4) -> 2 vertices * 3 = 6 floats
+      // lod2: quarter resolution (step 4 triangles) -> 2 triangles * 9 floats = 18 floats
       const lod2Buffer = decimateGeometryBuffer(positions, "lod2", 3)
-      expect(lod2Buffer.length).toBe(6)
+      expect(lod2Buffer.length).toBe(18)
       expect(lod2Buffer[0]).toBe(0)
-      expect(lod2Buffer[3]).toBe(12)
+      expect(lod2Buffer[9]).toBe(36)
     })
 
     it("decimates triangle index buffers accurately", () => {
@@ -779,15 +775,15 @@ describe("Milestone 5 Adversarial Probes Suite", () => {
       const lods100k = generateMeshLods(100000)
       expect(lods100k).toEqual({ lod0: 100000, lod1: 50000, lod2: 25000 })
 
-      // Decimating a buffer of 50,000 vertices (150,000 floats)
+      // Decimating a buffer of 50,000 vertices (16,666 triangles -> floor(16666/2)*9, floor(16666/4)*9)
       const bigBuffer = new Float32Array(50000 * 3)
       for (let i = 0; i < 50000 * 3; i++) bigBuffer[i] = i
 
       const decimatedLod1 = decimateGeometryBuffer(bigBuffer, "lod1", 3)
-      expect(decimatedLod1.length).toBe(25000 * 3)
+      expect(decimatedLod1.length).toBe(Math.floor(Math.floor(50000 / 3) / 2) * 9)
 
       const decimatedLod2 = decimateGeometryBuffer(bigBuffer, "lod2", 3)
-      expect(decimatedLod2.length).toBe(12500 * 3)
+      expect(decimatedLod2.length).toBe(Math.floor(Math.floor(50000 / 3) / 4) * 9)
     })
 
 
@@ -2083,21 +2079,21 @@ describe("Tier 5: Comprehensive White-Box Adversarial Coverage & Boundary Harden
     })
 
     it("5.4 decimateGeometryBuffer and decimateIndices step through buffers correctly", () => {
-      // 8 vertices in 3D (stride 3) = 24 floats
-      const positions = new Float32Array(24)
-      for (let i = 0; i < 24; i++) positions[i] = i
+      // 8 triangles in 3D (3 verts/tri * 3 floats/vert = 9 floats/tri) = 72 floats
+      const positions = new Float32Array(72)
+      for (let i = 0; i < 72; i++) positions[i] = i
 
       // lod0: exact clone
       const lod0 = decimateGeometryBuffer(positions, "lod0", 3)
-      expect(lod0.length).toBe(24)
+      expect(lod0.length).toBe(72)
 
-      // lod1: step 2 -> 4 vertices = 12 floats
+      // lod1: step 2 triangles -> 4 triangles = 36 floats
       const lod1 = decimateGeometryBuffer(positions, "lod1", 3)
-      expect(lod1.length).toBe(12)
+      expect(lod1.length).toBe(36)
 
-      // lod2: step 4 -> 2 vertices = 6 floats
+      // lod2: step 4 triangles -> 2 triangles = 18 floats
       const lod2 = decimateGeometryBuffer(positions, "lod2", 3)
-      expect(lod2.length).toBe(6)
+      expect(lod2.length).toBe(18)
 
       // Indices decimation: 4 triangles (12 indices)
       const indices = new Uint16Array([0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4])
@@ -2182,12 +2178,17 @@ describe("telemetry / budget / LOD / streaming under stress (w1-c-tooling handof
     expect(lods).toEqual({ lod0: 500000, lod1: 250000, lod2: 125000 })
     expect([5, 10, 10.1, 30, 30.1, Infinity].map((d) => selectLodByDistance(d))).toEqual(["lod0", "lod0", "lod1", "lod1", "lod2", "lod2"])
 
-    const pos = new Float32Array(500000 * 3)
+    // 160,000 triangles * 3 verts/tri = 480,000 vertices
+    const pos = new Float32Array(480000 * 3)
     for (let i = 0; i < pos.length; i++) pos[i] = (i % 1000) * 0.1
     const l1 = decimateGeometryBuffer(pos, "lod1", 3)
-    expect(l1).toHaveLength(750000)
-    expect([...l1.subarray(0, 6)]).toEqual([pos[0], pos[1], pos[2], pos[6], pos[7], pos[8]])
-    expect(decimateGeometryBuffer(pos, "lod2", 3)).toHaveLength(375000)
+    expect(l1).toHaveLength(720000)
+    // First 9 floats = triangle 0 (pos[0..8]), next 9 floats = triangle 2 (pos[18..26])
+    expect([...l1.subarray(0, 12)]).toEqual([
+      pos[0], pos[1], pos[2], pos[3], pos[4], pos[5], pos[6], pos[7], pos[8],
+      pos[18], pos[19], pos[20],
+    ])
+    expect(decimateGeometryBuffer(pos, "lod2", 3)).toHaveLength(360000)
 
     const idx = new Uint32Array(750000)
     for (let t = 0; t < 250000; t++) idx.set([t, t + 1, t + 2], t * 3)

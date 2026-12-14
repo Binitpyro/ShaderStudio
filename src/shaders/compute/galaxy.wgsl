@@ -28,6 +28,14 @@ fn hash33(p: vec3<f32>) -> vec3<f32> {
   return fract(sin(q) * 43758.5453123) * 2.0 - 1.0;
 }
 
+fn safeNormalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let lenSq = dot(v, v);
+  if (lenSq > 1.0e-12) {
+    return v * inverseSqrt(lenSq);
+  }
+  return fallback;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let index = global_id.x;
@@ -42,12 +50,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let eps = 0.2;
 
   // Central supermassive core gravity
-  let corePull = -normalize(vec3<f32>(p.position.x, 0.0, p.position.z)) * (params.strength * 4.0 / (rPlane + eps));
+  let corePull = -safeNormalize(vec3<f32>(p.position.x, 0.0, p.position.z), vec3<f32>(0.0)) * (params.strength * 4.0 / (rPlane + eps));
   // Flat disk vertical spring pull to keep galaxy flat
   let diskFlat = vec3<f32>(0.0, -p.position.y * 8.0, 0.0);
 
   // Tangential orbital velocity force (cross product with up vector)
-  let tangent = normalize(vec3<f32>(-p.position.z, 0.0, p.position.x));
+  let tangent = safeNormalize(vec3<f32>(-p.position.z, 0.0, p.position.x), vec3<f32>(0.0));
   let orbitalSpeed = sqrt(params.strength * 4.0 / max(rPlane, 0.3));
   let orbitForce = (tangent * orbitalSpeed - p.velocity) * 1.5;
 
