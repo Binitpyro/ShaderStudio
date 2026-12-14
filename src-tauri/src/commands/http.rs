@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
@@ -13,7 +13,9 @@ pub struct NativeHttpRequest {
     pub method: String,
     pub headers: Option<HashMap<String, String>>,
     pub body: Option<String>,
-    #[serde(default, alias = "allowedLocalPorts")]
+    /// Extra loopback ports beyond `DEFAULT_LOCAL_AI_PORTS`. Never read from IPC: a webview script
+    /// could otherwise open any loopback port. Set only from Rust (tests).
+    #[serde(skip)]
     pub allowed_local_ports: Option<Vec<u16>>,
 }
 
@@ -133,6 +135,43 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || is_discard
 }
 
+/// DNS resolver for the AI proxy client that drops non-public addresses after lookup, so a public
+/// hostname (e.g. `169.254.169.254.nip.io`) cannot point the proxy at loopback, private ranges or
+/// cloud metadata. Only the literal name `localhost` may resolve to loopback (plain-HTTP local AI).
+pub struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(resolve_public(name.as_str().to_string()))
+    }
+}
+
+async fn resolve_public(
+    host: String,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let lookup = host.clone();
+    let addrs: Vec<SocketAddr> =
+        tauri::async_runtime::spawn_blocking(move || (lookup.as_str(), 0).to_socket_addrs())
+            .await??
+            .collect();
+    let allowed = filter_resolved_addrs(&host, addrs);
+    if allowed.is_empty() {
+        return Err(format!("{} resolves only to non-public addresses", host).into());
+    }
+    Ok(Box::new(allowed.into_iter()))
+}
+
+fn filter_resolved_addrs(host: &str, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let is_localhost = host.trim_end_matches('.').eq_ignore_ascii_case("localhost");
+    addrs
+        .into_iter()
+        .filter(|a| match a.ip() {
+            IpAddr::V4(ip) => (is_localhost && ip.is_loopback()) || !is_disallowed_ipv4(ip),
+            IpAddr::V6(ip) => (is_localhost && ip.is_loopback()) || !is_disallowed_ipv6(ip),
+        })
+        .collect()
+}
+
 fn is_disallowed_domain(domain: &str) -> bool {
     let d = domain.trim_end_matches('.').to_ascii_lowercase();
     d.is_empty()
@@ -244,10 +283,6 @@ fn build_validated_request(
     let method = match request.method.to_uppercase().as_str() {
         "POST" => reqwest::Method::POST,
         "GET" => reqwest::Method::GET,
-        "PUT" => reqwest::Method::PUT,
-        "DELETE" => reqwest::Method::DELETE,
-        "HEAD" => reqwest::Method::HEAD,
-        "OPTIONS" => reqwest::Method::OPTIONS,
         _ => return Err(format!("Unsupported HTTP method: {}", request.method)),
     };
 
@@ -478,6 +513,29 @@ pub async fn http_abort_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_drops_non_public_addresses_for_public_names() {
+        let addrs: Vec<SocketAddr> = ["127.0.0.1:0", "169.254.169.254:0", "10.0.0.5:0", "[::1]:0", "93.184.216.34:0"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let kept = filter_resolved_addrs("169.254.169.254.nip.io", addrs.clone());
+        assert_eq!(kept, vec!["93.184.216.34:0".parse::<SocketAddr>().unwrap()]);
+        let local = filter_resolved_addrs("localhost", addrs);
+        assert!(local.contains(&"127.0.0.1:0".parse().unwrap()));
+        assert!(local.contains(&"[::1]:0".parse().unwrap()));
+        assert!(!local.contains(&"10.0.0.5:0".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipc_cannot_set_extra_local_ports() {
+        let req: NativeHttpRequest = serde_json::from_str(
+            r#"{"url":"http://localhost:22/","method":"GET","allowedLocalPorts":[22],"allowed_local_ports":[22]}"#,
+        )
+        .unwrap();
+        assert!(req.allowed_local_ports.is_none());
+    }
 
     #[test]
     fn allows_public_https_ai_endpoints() {

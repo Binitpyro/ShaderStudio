@@ -125,6 +125,7 @@ pub fn run() {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(commands::http::PublicOnlyResolver))
         .build()
         .expect("failed to initialize shared HTTP client");
 
