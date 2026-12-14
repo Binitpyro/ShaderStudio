@@ -2,11 +2,19 @@
 //! (no shared or global state, so tests are safe to run in parallel) and never touches ~/Documents.
 
 use shaderstudio_desktop_lib::commands::fs_dialog::{
-    default_project_path_in, get_default_project_path, load_project, save_project, validate_project_path,
-    PickedPaths, EXTENSION_ERROR, NOT_PICKED_ERROR,
+    default_project_path_in, get_default_project_path, load_project, save_project, validate_export_path,
+    validate_project_path, write_export_to_path, PickedPaths, EXTENSION_ERROR, MAX_EXPORT_BYTES,
+    MAX_PROJECT_BYTES, NOT_PICKED_ERROR,
 };
+use shaderstudio_desktop_lib::commands::secrets::{
+    delete_secret_with, get_secret_with, set_secret_with, validate_secret_provider, SecretBackend,
+    INVALID_PROVIDER_ERROR, SECRET_SERVICE_NAME,
+};
+use shaderstudio_desktop_lib::{append_crash_log, extract_launch_project_arg};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 struct TempDir(PathBuf);
 
@@ -217,4 +225,98 @@ async fn concurrent_save_load_is_isolated_per_file() {
     for h in handles {
         h.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn save_project_rejects_oversized_payload_and_writes_atomically() {
+    let dir = TempDir::new("max_bytes_atomic");
+    let file = dir.file("huge.shaderstudio");
+    let picked = PickedPaths::default();
+    picked.record(&file).unwrap();
+
+    // First write valid state
+    save_project(&picked, Some(file.clone()), "{\"ok\":true}".into()).await.unwrap();
+
+    // Reject payload > MAX_PROJECT_BYTES without corrupting existing file or leaving .tmp residue
+    let oversized = "a".repeat((MAX_PROJECT_BYTES as usize) + 1);
+    let err = save_project(&picked, Some(file.clone()), oversized).await.unwrap_err();
+    assert!(err.contains("File too large"), "{err}");
+    assert_eq!(load_project(&picked, Some(file.clone())).await.unwrap().1, "{\"ok\":true}");
+
+    let names: Vec<String> = fs::read_dir(&dir.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["huge.shaderstudio".to_string()]);
+}
+
+#[tokio::test]
+async fn export_binary_allows_supported_formats_and_rejects_unsafe_paths() {
+    let dir = TempDir::new("exports");
+    for ext in ["png", "webm", "gltf", "zip", "wgsl", "glsl"] {
+        let p = dir.file(&format!("out.{ext}"));
+        let bytes = format!("payload-{ext}").into_bytes();
+        assert_eq!(write_export_to_path(&p, bytes.clone()).await.unwrap(), p);
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+    }
+
+    for bad in [
+        dir.file("bad.exe"),
+        dir.file("bad.html"),
+        dir.file("evil.exe.png"),
+        dir.file("../escape.png"),
+        "".to_string(),
+    ] {
+        assert!(validate_export_path(&bad).is_err(), "expected {bad:?} to be rejected");
+        assert!(write_export_to_path(&bad, vec![1, 2, 3]).await.is_err());
+    }
+
+    assert!(MAX_EXPORT_BYTES >= MAX_PROJECT_BYTES);
+}
+
+#[test]
+fn secrets_allowlist_and_service_scope_are_enforced() {
+    #[derive(Default)]
+    struct MockStore(Mutex<HashMap<(String, String), String>>);
+    impl SecretBackend for MockStore {
+        fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert((service.into(), account.into()), value.into());
+            Ok(())
+        }
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().get(&(service.into(), account.into())).cloned())
+        }
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(&(service.into(), account.into()));
+            Ok(())
+        }
+    }
+
+    let store = MockStore::default();
+    for valid in ["gemini", "anthropic", "openai", "custom"] {
+        assert_eq!(validate_secret_provider(valid).unwrap(), valid);
+        set_secret_with(&store, valid, "sk-test").unwrap();
+        assert_eq!(get_secret_with(&store, valid).unwrap().as_deref(), Some("sk-test"));
+        assert!(store.0.lock().unwrap().contains_key(&(SECRET_SERVICE_NAME.into(), valid.into())));
+        delete_secret_with(&store, valid).unwrap();
+        assert_eq!(get_secret_with(&store, valid).unwrap(), None);
+    }
+
+    for bad in ["ollama", "lmstudio", "GEMINI", "../gemini", ""] {
+        assert_eq!(set_secret_with(&store, bad, "x").unwrap_err(), INVALID_PROVIDER_ERROR);
+    }
+}
+
+#[test]
+fn launch_arg_and_crash_log_helpers_behave_safely() {
+    let dir = TempDir::new("launch_panic");
+    let valid = extract_launch_project_arg(["--minimized", "hero.shaderstudio"], Some(Path::new(&dir.0)));
+    assert_eq!(valid, Some(dir.0.join("hero.shaderstudio").to_string_lossy().into_owned()));
+    assert_eq!(extract_launch_project_arg(["../evil.shaderstudio"], Some(Path::new(&dir.0))), None);
+    assert_eq!(extract_launch_project_arg(["package.json"], Some(Path::new(&dir.0))), None);
+
+    append_crash_log(&dir.0, "src/lib.rs:42:5", "simulated panic");
+    let crash_log = fs::read_to_string(dir.0.join("crash.log")).unwrap();
+    assert!(crash_log.contains("PANIC at src/lib.rs:42:5: simulated panic"));
 }

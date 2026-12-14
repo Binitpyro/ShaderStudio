@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for the ShaderStudio main window: window controls. Native dialogs run inside Rust commands that record the picked path, and file IO goes through the save/load commands (picked paths only), so no dialog, fs or shell plugin permissions are granted to the webview.",
+  "description": "Capabilities for the ShaderStudio main window: window controls and log forwarding. Native dialogs, keychain secrets, and project/export file IO run inside scoped Rust commands, so no dialog, fs, or shell plugin permissions are granted to the webview.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
-    "core:window:allow-close"
+    "core:window:allow-close",
+    "log:default"
   ]
 }
