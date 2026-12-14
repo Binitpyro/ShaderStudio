@@ -59,11 +59,15 @@ export function isSafePath(targetPath, rootDir) {
   if (!rootDir || typeof rootDir !== "string") return false
   if (targetPath.includes("\0")) return false // Null byte injection rejection
 
+  const isWindows = process.platform === "win32"
+  // A drive path ("C:\x") is an escape attempt off Windows, where resolve() would keep it inside root.
+  if (!isWindows && /^[a-zA-Z]:/.test(targetPath)) return false
+
   const resolvedRoot = resolve(rootDir)
-  const resolvedTarget = resolve(resolvedRoot, targetPath)
+  // Treat "\" as a separator on every OS, so "..\x" can't slip past POSIX resolve().
+  const resolvedTarget = resolve(resolvedRoot, targetPath.replaceAll("\\", "/"))
   const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep
 
-  const isWindows = process.platform === "win32"
   const normTarget = isWindows ? resolvedTarget.toLowerCase() : resolvedTarget
   const normRoot = isWindows ? resolvedRoot.toLowerCase() : resolvedRoot
   const normPrefix = isWindows ? rootPrefix.toLowerCase() : rootPrefix
