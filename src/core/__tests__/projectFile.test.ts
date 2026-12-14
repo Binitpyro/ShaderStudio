@@ -22,7 +22,7 @@ describe("projectFile", () => {
     expect(r.ok).toBe(true)
     if (r.ok) {
       expect(r.project.name).toBe("Round Trip")
-      expect(r.project.graph?.nodes.length).toBe(p.graph?.nodes.length)
+      expect(r.project.graphNodes?.length).toBe(p.graphNodes?.length)
     }
   })
 

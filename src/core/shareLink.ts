@@ -12,7 +12,7 @@ export const MAX_SHARE_CHARS = 64 * 1024
 export const WEB_APP_URL = "https://binitpyro.github.io/ShaderStudio/"
 
 async function pipe(bytes: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
-  const out = new Blob([bytes]).stream().pipeThrough(stream)
+  const out = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(stream)
   return new Uint8Array(await new Response(out).arrayBuffer())
 }
 
