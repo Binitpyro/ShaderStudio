@@ -7,7 +7,8 @@ import { renderCoordinator, type PerformanceMetrics } from "@/core/renderCoordin
 import { Button, Segmented, Separator, Slider } from "@/components/ui"
 import { ShortcutTip, TipIconButton } from "@/components/layout/ShortcutTip"
 import { cn } from "@/lib/utils"
-import { Play, Pause, RotateCcw, Sparkles, Download, LayoutTemplate, Sun, Moon, PanelLeft, PanelRight } from "lucide-react"
+import { useHistoryStore, undo, redo } from "@/stores/history"
+import { Play, Pause, RotateCcw, Sparkles, Download, LayoutTemplate, Sun, Moon, PanelLeft, PanelRight, Undo2, Redo2 } from "lucide-react"
 
 /** Focus inside these owns the Space key (code editor, node-graph canvas which opens its palette on Space). */
 const SPACE_IGNORE_SELECTOR = ".monaco-editor, .react-flow, [data-node-graph], [data-space-passthrough]"
@@ -41,7 +42,14 @@ function useShellShortcuts() {
       if (e.ctrlKey || e.metaKey) {
         const key = typeof e.key === "string" ? e.key.toLowerCase() : ""
         const layout = useLayoutStore.getState()
-        if (key === "b") {
+        if (key === "z" || key === "y") {
+          // Text fields and Monaco keep their own undo.
+          const tagName = target?.tagName?.toLowerCase()
+          if (tagName === "input" || tagName === "textarea" || target?.isContentEditable || target?.closest?.(EDITOR_SELECTOR)) return
+          e.preventDefault()
+          if (key === "y" || e.shiftKey) redo()
+          else undo()
+        } else if (key === "b") {
           e.preventDefault()
           layout.toggleLeftSidebar()
         } else if ((key === "j" || key === "i") && !target?.closest?.(EDITOR_SELECTOR)) {
@@ -224,6 +232,8 @@ export function Toolbar({ onOpenExport }: { onOpenExport?: () => void }) {
   const focusCopilot = useLayoutStore((state) => state.focusCopilot)
 
   useShellShortcuts()
+  const canUndo = useHistoryStore((s) => s.canUndo)
+  const canRedo = useHistoryStore((s) => s.canRedo)
 
   return (
     <header className="z-20 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-panel px-3 select-none">
@@ -268,6 +278,13 @@ export function Toolbar({ onOpenExport }: { onOpenExport?: () => void }) {
 
       {/* Actions */}
       <div className="flex shrink-0 items-center gap-1">
+        <TipIconButton label="Undo" keys={["Ctrl", "Z"]} disabled={!canUndo} onClick={undo} data-testid="toolbar-undo">
+          <Undo2 />
+        </TipIconButton>
+        <TipIconButton label="Redo" keys={["Ctrl", "Shift", "Z"]} disabled={!canRedo} onClick={redo} data-testid="toolbar-redo">
+          <Redo2 />
+        </TipIconButton>
+        <Separator orientation="vertical" className="mx-1 h-5" />
         <BarButton label="Templates" icon={<LayoutTemplate />} pressed={isLeftSidebarOpen && activeTab === "templates"} onClick={() => openActivityTab("templates")} />
         <BarButton label="Copilot" icon={<Sparkles />} pressed={isLeftSidebarOpen && activeTab === "copilot"} onClick={focusCopilot} />
         {onOpenExport && <BarButton label="Export" variant="primary" icon={<Download />} onClick={onOpenExport} />}

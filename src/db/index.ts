@@ -18,9 +18,17 @@ function newProjectId(): string {
     : `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
+/** Crash-recovery copy of the open project's unsaved work. One row, key "current". */
+export interface AutosaveRow {
+  key: string
+  project: ProjectData
+  savedAt: number
+}
+
 class ShaderStudioDB extends Dexie {
   snapshots!: EntityTable<ShaderSnapshot, "id">
   projects!: EntityTable<SavedProject, "id">
+  autosave!: EntityTable<AutosaveRow, "key">
   constructor() {
     super("ShaderStudioDB")
     this.version(2).stores({
@@ -42,10 +50,34 @@ class ShaderStudioDB extends Dexie {
             if (!project.projectId) project.projectId = newProjectId()
           })
       )
+    // v4: autosave table for crash recovery.
+    this.version(4).stores({
+      snapshots: "++id, path, timestamp, [path+timestamp]",
+      projects: "++id, projectId, name, updatedAt",
+      autosave: "key",
+    })
   }
 }
 
 export const db = new ShaderStudioDB()
+
+const AUTOSAVE_KEY = "current"
+
+export async function writeAutosave(project: ProjectData) {
+  await db.autosave.put({ key: AUTOSAVE_KEY, project, savedAt: Date.now() })
+}
+
+/** The autosaved project, validated like any stored row; null when absent or unreadable. */
+export async function readAutosave(): Promise<{ project: ProjectData; savedAt: number } | null> {
+  const row = await db.autosave.get(AUTOSAVE_KEY)
+  if (!row) return null
+  const checked = validateStoredProject(row.project)
+  return checked.ok ? { project: checked.data, savedAt: row.savedAt } : null
+}
+
+export async function clearAutosave() {
+  await db.autosave.delete(AUTOSAVE_KEY)
+}
 
 export async function saveSnapshot(path: string, content: string) {
   await db.snapshots.add({ path, content, timestamp: Date.now() })

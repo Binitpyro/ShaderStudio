@@ -16,7 +16,10 @@ import {
   SlidersHorizontal,
   Gamepad2,
   Package,
+  Link2,
 } from "lucide-react"
+import { createShareLink, WEB_APP_URL } from "@/core/shareLink"
+import { isTauri } from "@/desktop/tauriBridge"
 import { bakePbrMaps, type PbrBakeResult, type PbrResolution, type PbrMapItem } from "@/core/textureBaker"
 // The exporters (and, lazily through them, the wasm engine) load with this lazily-mounted modal, never with the app entry.
 import { generateExport, createNpmPackageZip, resolveGlslSource, type ExportTarget, type ExportResult, type ExportGeometry } from "@/core/engineTranspiler"
@@ -56,6 +59,9 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
   const [copied, setCopied] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  /** null idle, "copied" after success, otherwise an error message to show. */
+  const [shareStatus, setShareStatus] = useState<string | null>(null)
+  const shareTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(copyTimer.current), [])
   const dialogRef = useRef<HTMLDivElement>(null)
   useDialogA11y(dialogRef, isOpen, onClose)
@@ -140,6 +146,24 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
     setCopied(true)
     clearTimeout(copyTimer.current)
     copyTimer.current = setTimeout(() => setCopied(false), 2000)
+  }
+
+  const handleShareLink = async () => {
+    // Desktop builds link to the hosted web app; the web build links to wherever it is served.
+    const base = isTauri() ? WEB_APP_URL : window.location.href
+    const result = await createShareLink(useProjectStore.getState().exportProjectData(), base)
+    if (!result.ok) {
+      setShareStatus(result.error)
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(result.url)
+      setShareStatus("copied")
+    } catch {
+      setShareStatus("Couldn't copy to the clipboard. Check the app's clipboard permission.")
+    }
+    clearTimeout(shareTimer.current)
+    shareTimer.current = setTimeout(() => setShareStatus(null), 2500)
   }
 
   const handleDownload = () => {
@@ -250,7 +274,16 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
             <h2 className="text-sm font-medium text-fg">Export</h2>
             <Badge tone="brand">Production ready</Badge>
           </div>
-          <IconButton label="Close" onClick={onClose}><X /></IconButton>
+          <div className="flex items-center gap-2">
+            {shareStatus && shareStatus !== "copied" && (
+              <span role="alert" className="max-w-md text-xs text-danger">{shareStatus}</span>
+            )}
+            <Button variant="outline" size="sm" onClick={handleShareLink} className="h-7 gap-1.5 text-xs" data-testid="export-share-link">
+              {shareStatus === "copied" ? <Check className="h-3.5 w-3.5 text-green-400" /> : <Link2 className="h-3.5 w-3.5" />}
+              {shareStatus === "copied" ? "Link copied" : "Copy share link"}
+            </Button>
+            <IconButton label="Close" onClick={onClose}><X /></IconButton>
+          </div>
         </div>
 
         {/* Tab Switcher & Action Bar */}

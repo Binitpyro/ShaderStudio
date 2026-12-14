@@ -13,6 +13,7 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let _ = tray::setup_tray(app.handle());
+                app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             }
             Ok(())
         })

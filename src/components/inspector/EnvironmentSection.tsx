@@ -22,11 +22,11 @@ export const ENVIRONMENT_PRESET_TILES: Array<{ id: EnvironmentPreset; label: str
 ]
 
 const QUICK_SKYMAPS = [
-  { name: "Daylight", src: "/environments/daylight.jpg" },
-  { name: "Sunset", src: "/environments/sunset.jpg" },
-  { name: "Night", src: "/environments/night.jpg" },
-  { name: "Studio", src: "/environments/studio.jpg" },
-  { name: "Cyberpunk", src: "/environments/cyberpunk.jpg" },
+  { name: "Daylight", src: `${import.meta.env.BASE_URL}environments/daylight.jpg` },
+  { name: "Sunset", src: `${import.meta.env.BASE_URL}environments/sunset.jpg` },
+  { name: "Night", src: `${import.meta.env.BASE_URL}environments/night.jpg` },
+  { name: "Studio", src: `${import.meta.env.BASE_URL}environments/studio.jpg` },
+  { name: "Cyberpunk", src: `${import.meta.env.BASE_URL}environments/cyberpunk.jpg` },
 ]
 
 const FALLBACK_ENV = { preset: "studio_warm" as EnvironmentPreset, exposure: 1.0, rotation: 0, backgroundBlur: 0.0, showSkybox: false, customTextureSrc: undefined as string | undefined }

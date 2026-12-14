@@ -6,6 +6,8 @@ import { connect } from "@/bridge/wsBridgeClient"
 import { Toolbar } from "@/components/Toolbar"
 import { WorkspaceLayout } from "@/components/layout/WorkspaceLayout"
 import { ErrorBoundary } from "@/components/common/ErrorBoundary"
+import { RecoveryPrompt } from "@/components/RecoveryPrompt"
+import { WelcomeScreen } from "@/components/WelcomeScreen"
 
 const ExportModal = lazy(() => import("@/components/ExportModal").then((m) => ({ default: m.ExportModal })))
 
@@ -31,6 +33,18 @@ function App() {
     if (!state.shaderSource && state._graphNodes.length === 0) {
       state.loadStarterScene()
     }
+  }, [])
+
+  // Opened from a share link (#s=...): load the shared project, then drop the fragment so a reload doesn't redo it.
+  useEffect(() => {
+    if (!window.location.hash.startsWith("#s=")) return
+    import("@/core/shareLink").then(async ({ readShareHash }) => {
+      const result = await readShareHash(window.location.hash)
+      window.history.replaceState(null, "", window.location.pathname + window.location.search)
+      if (!result) return
+      if (result.ok) useProjectStore.getState().loadProjectData(result.data)
+      else window.alert(result.error)
+    })
   }, [])
 
   // Autoplay procedural audio synth on first user window gesture
@@ -79,6 +93,8 @@ function App() {
           <WorkspaceLayout />
         </ErrorBoundary>
       </main>
+      <WelcomeScreen />
+      <RecoveryPrompt />
       {/* Mounted only while open so their chunks load on demand. */}
       <Suspense fallback={null}>
         {isExportOpen && <ExportModal isOpen onClose={() => setIsExportOpen(false)} />}

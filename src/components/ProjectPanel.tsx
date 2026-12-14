@@ -1,8 +1,9 @@
 import { useState, useCallback, useRef } from "react"
 import { useProjectStore } from "@/stores/projectStore"
-import { saveProject, loadProject, listProjects, deleteProject, parseProjectJson, uniqueImportName, resolveOpenedProject } from "@/db"
+import { saveProject, loadProject, listProjects, deleteProject, uniqueImportName, resolveOpenedProject } from "@/db"
+import { serializeProjectFile, parseProjectFile } from "@/core/projectFile"
 import { Button } from "@/components/ui/button"
-import { Save, FolderOpen, Download, Upload, FilePlus, Trash2, Sparkles, HardDriveDownload, HardDriveUpload } from "lucide-react"
+import { Save, FolderOpen, Download, Upload, FilePlus, Trash2, Sparkles } from "lucide-react"
 import { createProjectFromShadertoy } from "@/core/shadertoyImporter"
 import {
   isTauri,
@@ -79,30 +80,42 @@ export function ProjectPanel() {
     refreshProjects()
   }, [refreshProjects])
 
-  const handleExportBundle = useCallback(() => {
-    const data = exportProjectData()
-    const json = JSON.stringify(data, null, 2)
-    const blob = new Blob([json], { type: "application/json" })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = `${data.name || "project"}.shaderstudio`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-  }, [exportProjectData])
+  const handleSaveFile = useCallback(async () => {
+    try {
+      setImportError(null)
+      const data = exportProjectData()
+      const text = serializeProjectFile(data)
+      const fileName = `${data.name || "project"}.shaderstudio`
+      if (isTauri()) {
+        const picked = await pickSaveProjectPath(fileName)
+        if (!picked) return
+        await saveProjectNative(picked, text)
+      } else {
+        const url = URL.createObjectURL(new Blob([text], { type: "application/json" }))
+        const a = document.createElement("a")
+        a.href = url
+        a.download = fileName
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        URL.revokeObjectURL(url)
+      }
+      setHasUnsavedChanges(false)
+    } catch (err: any) {
+      setImportError(err?.message || "Failed to save project file")
+    }
+  }, [exportProjectData, setHasUnsavedChanges])
 
   const processProjectJSON = useCallback(async (jsonText: string) => {
     try {
       setImportError(null)
-      const parsed = parseProjectJson(jsonText)
+      const parsed = parseProjectFile(jsonText)
       if (!parsed.ok) {
         setImportError(parsed.error)
         return
       }
       // Re-opening a file you saved updates that project (after asking) instead of duplicating it every time.
-      const data = resolveOpenedProject(parsed.data, parsed.fileProjectId, await listProjects(), (name) =>
+      const data = resolveOpenedProject(parsed.project, parsed.fileProjectId, await listProjects(), (name) =>
         window.confirm(`"${name}" is already in your library. OK updates it in place; Cancel opens a separate copy.`)
       )
       loadProjectData(data)
@@ -152,39 +165,19 @@ export function ProjectPanel() {
     }
   }, [shadertoyCode, shadertoyName, loadProjectData, triggerRecompile, setCurrentProjectName])
 
-  const handleNativeSave = useCallback(async () => {
-    try {
-      setImportError(null)
-      const data = exportProjectData()
-      let fileName = `${data.name || "project"}.shaderstudio`
-      if (isTauri()) {
-        const picked = await pickSaveProjectPath(fileName)
-        if (!picked) return
-        fileName = picked
-      }
-      const json = JSON.stringify(data, null, 2)
-      await saveProjectNative(fileName, json)
-      setHasUnsavedChanges(false)
-    } catch (err: any) {
-      setImportError(err.message || "Failed to save native project")
+  const handleOpenFile = useCallback(async () => {
+    if (!isTauri()) {
+      fileInputRef.current?.click()
+      return
     }
-  }, [exportProjectData, setHasUnsavedChanges])
-
-  const handleNativeLoad = useCallback(async () => {
     try {
       setImportError(null)
-      let targetPath: string | undefined = undefined
-      if (isTauri()) {
-        const picked = await pickOpenProjectPath()
-        if (!picked) return
-        targetPath = picked
-      }
-      const [, content] = await loadProjectNative(targetPath)
-      if (content) {
-        await processProjectJSON(content)
-      }
+      const picked = await pickOpenProjectPath()
+      if (!picked) return
+      const [, content] = await loadProjectNative(picked)
+      if (content) await processProjectJSON(content)
     } catch (err: any) {
-      setImportError(err.message || "Failed to load native project")
+      setImportError(err?.message || "Failed to open project file")
     }
   }, [processProjectJSON])
 
@@ -193,7 +186,7 @@ export function ProjectPanel() {
       <input
         type="file"
         ref={fileInputRef}
-        accept=".json,.shaderstudio"
+        accept=".shaderstudio,.json"
         className="hidden"
         onChange={handleFileChange}
       />
@@ -232,12 +225,12 @@ export function ProjectPanel() {
         <Button
           variant="outline"
           size="sm"
-          onClick={() => fileInputRef.current?.click()}
-          title="Import .shaderstudio or .json file"
+          onClick={handleOpenFile}
+          title="Open a .shaderstudio file"
           className="text-xs h-7 px-1.5 gap-1"
         >
           <Upload className="h-3 w-3" />
-          <span>Import</span>
+          <span>Open file…</span>
         </Button>
         <Button
           variant="outline"
@@ -252,39 +245,14 @@ export function ProjectPanel() {
         <Button
           variant="outline"
           size="sm"
-          onClick={handleExportBundle}
-          title="Export as .shaderstudio bundle"
+          onClick={handleSaveFile}
+          title="Save as a portable .shaderstudio file"
           className="text-xs h-7 px-1.5 gap-1"
         >
           <Download className="h-3 w-3" />
-          <span>Export</span>
+          <span>Save as file…</span>
         </Button>
       </div>
-
-      {isTauri() && (
-        <div className="grid grid-cols-2 gap-1 pt-1 border-t border-line">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleNativeSave}
-            title="Save to native .shaderstudio file"
-            className="text-xs h-7 px-1.5 gap-1"
-          >
-            <HardDriveDownload className="h-3 w-3" />
-            <span>Native Save</span>
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleNativeLoad}
-            title="Load from native .shaderstudio file"
-            className="text-xs h-7 px-1.5 gap-1"
-          >
-            <HardDriveUpload className="h-3 w-3" />
-            <span>Native Open</span>
-          </Button>
-        </div>
-      )}
 
       {importError && (
         <div className="text-2xs text-danger bg-danger-soft p-1.5 rounded border border-destructive/20">
