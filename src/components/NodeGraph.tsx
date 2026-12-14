@@ -43,9 +43,29 @@ import { MathExpressionNode } from "@/components/nodes/MathExpressionNode"
 import { CommentNode } from "@/components/nodes/CommentNode"
 import { FrameNode } from "@/components/nodes/FrameNode"
 import { DeletableEdge } from "@/components/nodes/DeletableEdge"
+import { ShaderMathNode } from "@/components/nodes/ShaderMathNode"
+import { ShaderVectorMathNode } from "@/components/nodes/ShaderVectorMathNode"
+import {
+  ShaderCombineXyzNode,
+  ShaderSeparateXyzNode,
+  ShaderCombineColorNode,
+  ShaderSeparateColorNode,
+} from "@/components/nodes/ShaderCombineSeparateNode"
+import { ShaderMixNode } from "@/components/nodes/ShaderMixNode"
+import {
+  ShaderValueNode,
+  ShaderColorNode,
+  ShaderMapRangeNode,
+} from "@/components/nodes/ShaderValueColorNodes"
+import { ShaderTextureCoordNode } from "@/components/nodes/ShaderTextureCoordNode"
+import { ShaderColorRampNode } from "@/components/nodes/ShaderColorRampNode"
+import { ShaderNoiseNode } from "@/components/nodes/ShaderNoiseNode"
+import { ShaderPrincipledBsdfNode } from "@/components/nodes/ShaderPrincipledBsdfNode"
 import { Button, Kbd, Separator } from "@/components/ui"
 import { compileGraph, buildSdfTree, type GraphNodeData, type RenderQueue } from "@/core/graphCompiler"
-import { useProjectStore, registerLiveGraphProvider } from "@/stores/projectStore"
+import { getSanitizedNodeIdMap } from "@/core/shaderNodes/shaderGraphCompiler"
+import { STARTER_VERT_GLSL } from "@/core/defaultStarterScene"
+import { useProjectStore, registerLiveGraphProvider, type UniformValue } from "@/stores/projectStore"
 import { collectSdfUniforms } from "@/core/sdf/sdfCompiler"
 import { debounce, type Debounced } from "@/utils/throttle"
 import { cn } from "@/lib/utils"
@@ -114,6 +134,20 @@ export const nodeTypes: NodeTypes = {
   math_expression: MathExpressionNode,
   comment: CommentNode,
   frame: FrameNode,
+  shader_math: ShaderMathNode,
+  shader_vector_math: ShaderVectorMathNode,
+  shader_combine_xyz: ShaderCombineXyzNode,
+  shader_separate_xyz: ShaderSeparateXyzNode,
+  shader_combine_color: ShaderCombineColorNode,
+  shader_separate_color: ShaderSeparateColorNode,
+  shader_mix: ShaderMixNode,
+  shader_map_range: ShaderMapRangeNode,
+  shader_value: ShaderValueNode,
+  shader_color: ShaderColorNode,
+  shader_tex_coord: ShaderTextureCoordNode,
+  shader_color_ramp: ShaderColorRampNode,
+  shader_noise: ShaderNoiseNode,
+  shader_principled_bsdf: ShaderPrincipledBsdfNode,
 }
 
 export const edgeTypes: EdgeTypes = { default: DeletableEdge }
@@ -151,6 +185,15 @@ const PARAM_KEYS: Record<string, readonly string[]> = {
   sdf_primitive: ["params"],
   sdf_operator: ["params"],
   uniform: ["defaultValue"],
+  shader_math: ["value1", "value2"],
+  shader_vector_math: ["vector1", "vector2", "scale"],
+  shader_value: ["value"],
+  shader_color: ["color"],
+  shader_mix: ["factor", "floatA", "floatB", "vectorA", "vectorB", "colorA", "colorB"],
+  shader_map_range: ["value", "fromMin", "fromMax", "toMin", "toMax", "steps"],
+  shader_color_ramp: ["factor"],
+  shader_noise: ["scale", "detail", "roughness", "distortion"],
+  shader_principled_bsdf: ["baseColor", "metallic", "roughness", "ior", "alpha", "emissionColor", "emissionStrength"],
 }
 
 type ReplaceKind = "structural" | "params" | "layout"
@@ -234,17 +277,72 @@ function mergeSdfUniforms(values: Record<string, number>) {
 
 /** Value-only edit: push SDF values (tree walk only: no source generation, no compileGraph) and uniform node defaults. */
 function pushParamValues(nodes: Node<GraphNodeData>[], edges: Edge[]) {
+  const store = useProjectStore.getState()
+  const sanitizedMap = getSanitizedNodeIdMap(nodes)
   for (const n of nodes) {
     if (n.data.type === "raymarch") {
       const input = edges.find((e) => e.target === n.id)
       if (input) mergeSdfUniforms(collectSdfUniforms(buildSdfTree(input.source, nodes, edges)))
     } else if (n.data.type === "uniform") {
       const u = n.data
-      const store = useProjectStore.getState()
       const gu = store.graphUniforms.find((g) => g.id === (u.uniformId || `uniform_${n.id}`))
       if (gu && JSON.stringify(gu.defaultValue) !== JSON.stringify(u.defaultValue)) {
         store.updateGraphUniform(gu.id, { defaultValue: u.defaultValue })
       }
+    } else if (n.data.type?.startsWith("shader_")) {
+      const safeId = sanitizedMap.get(n.id) ?? (n.id.replace(/[^a-zA-Z0-9_]/g, "_") || "node")
+      const d = n.data as any
+      const changed: Record<string, UniformValue> = {}
+      if (d.type === "shader_math") {
+        if (d.value1 !== undefined) changed[`u_sn_m1_${safeId}`] = { type: "float", value: d.value1 }
+        if (d.value2 !== undefined) changed[`u_sn_m2_${safeId}`] = { type: "float", value: d.value2 }
+      } else if (d.type === "shader_vector_math") {
+        if (d.vector1) changed[`u_sn_vm1_${safeId}`] = { type: "vec3", value: d.vector1 }
+        if (d.vector2) changed[`u_sn_vm2_${safeId}`] = { type: "vec3", value: d.vector2 }
+        if (d.scale !== undefined) changed[`u_sn_vms_${safeId}`] = { type: "float", value: d.scale }
+      } else if (d.type === "shader_value") {
+        if (d.value !== undefined) changed[`u_sn_val_${safeId}`] = { type: "float", value: d.value }
+      } else if (d.type === "shader_color") {
+        if (d.color) changed[`u_sn_col_${safeId}`] = { type: "vec4", value: d.color }
+      } else if (d.type === "shader_mix") {
+        if (d.factor !== undefined) changed[`u_sn_mix_f_${safeId}`] = { type: "float", value: d.factor }
+        const dt = d.dataType || "color"
+        if (dt === "float") {
+          if (d.floatA !== undefined) changed[`u_sn_mix_fa_${safeId}`] = { type: "float", value: d.floatA }
+          if (d.floatB !== undefined) changed[`u_sn_mix_fb_${safeId}`] = { type: "float", value: d.floatB }
+        } else if (dt === "vector") {
+          if (d.vectorA) changed[`u_sn_mix_va_${safeId}`] = { type: "vec3", value: d.vectorA }
+          if (d.vectorB) changed[`u_sn_mix_vb_${safeId}`] = { type: "vec3", value: d.vectorB }
+        } else {
+          if (d.colorA) changed[`u_sn_mix_ca_${safeId}`] = { type: "vec4", value: d.colorA }
+          if (d.colorB) changed[`u_sn_mix_cb_${safeId}`] = { type: "vec4", value: d.colorB }
+        }
+      } else if (d.type === "shader_map_range") {
+        if (d.value !== undefined) changed[`u_sn_mr_v_${safeId}`] = { type: "float", value: d.value }
+        if (d.fromMin !== undefined) changed[`u_sn_mr_fmin_${safeId}`] = { type: "float", value: d.fromMin }
+        if (d.fromMax !== undefined) changed[`u_sn_mr_fmax_${safeId}`] = { type: "float", value: d.fromMax }
+        if (d.toMin !== undefined) changed[`u_sn_mr_tmin_${safeId}`] = { type: "float", value: d.toMin }
+        if (d.toMax !== undefined) changed[`u_sn_mr_tmax_${safeId}`] = { type: "float", value: d.toMax }
+        if (d.interpolation === "stepped" && d.steps !== undefined) {
+          changed[`u_sn_mr_steps_${safeId}`] = { type: "float", value: d.steps }
+        }
+      } else if (d.type === "shader_color_ramp") {
+        if (d.factor !== undefined) changed[`u_sn_cr_f_${safeId}`] = { type: "float", value: d.factor }
+      } else if (d.type === "shader_noise") {
+        if (d.scale !== undefined) changed[`u_sn_ns_${safeId}`] = { type: "float", value: d.scale }
+        if (d.detail !== undefined) changed[`u_sn_nd_${safeId}`] = { type: "float", value: d.detail }
+        if (d.roughness !== undefined) changed[`u_sn_nr_${safeId}`] = { type: "float", value: d.roughness }
+        if (d.distortion !== undefined) changed[`u_sn_ndist_${safeId}`] = { type: "float", value: d.distortion }
+      } else if (d.type === "shader_principled_bsdf") {
+        if (d.baseColor) changed[`u_sn_pbr_c_${safeId}`] = { type: "color", value: d.baseColor.slice(0, 3) }
+        if (d.metallic !== undefined) changed[`u_sn_pbr_m_${safeId}`] = { type: "float", value: d.metallic }
+        if (d.roughness !== undefined) changed[`u_sn_pbr_r_${safeId}`] = { type: "float", value: d.roughness }
+        if (d.ior !== undefined) changed[`u_sn_pbr_ior_${safeId}`] = { type: "float", value: d.ior }
+        if (d.emissionColor) changed[`u_sn_pbr_e_${safeId}`] = { type: "color", value: d.emissionColor.slice(0, 3) }
+        if (d.emissionStrength !== undefined) changed[`u_sn_pbr_es_${safeId}`] = { type: "float", value: d.emissionStrength }
+        if (d.alpha !== undefined) changed[`u_sn_pbr_a_${safeId}`] = { type: "float", value: d.alpha }
+      }
+      if (Object.keys(changed).length > 0) store.mergeUniformValues(changed)
     }
   }
 }
@@ -284,6 +382,29 @@ export function compileAndPublish(nodes: Node<GraphNodeData>[], edges: Edge[]) {
     if (key !== sync.raymarchSources) {
       sync.raymarchSources = key
       store.setGeneratedSources({ wgsl: raymarch.wgslSource, glsl: raymarch.glslSource })
+      store.triggerRecompile()
+    }
+  } else if (result.shaderSources) {
+    if (result.shaderUniforms && Object.keys(result.shaderUniforms).length > 0) {
+      const existing = store.uniformValues
+      const toMerge: Record<string, UniformValue> = {}
+      for (const [k, u] of Object.entries(result.shaderUniforms)) {
+        const cur = existing[k]
+        if (!cur || cur.type !== u.type) {
+          toMerge[k] = u
+        }
+      }
+      if (Object.keys(toMerge).length > 0) {
+        store.mergeUniformValues(toMerge)
+      }
+    }
+    if (!store.vertexShaderSource || !store.vertexShaderSource.includes("v_world_pos")) {
+      useProjectStore.setState({ vertexShaderSource: STARTER_VERT_GLSL })
+    }
+    const key = result.shaderSources.wgsl + "\u0000" + result.shaderSources.glsl
+    if (key !== sync.raymarchSources) {
+      sync.raymarchSources = key
+      store.setGeneratedSources({ wgsl: result.shaderSources.wgsl, glsl: result.shaderSources.glsl })
       store.triggerRecompile()
     }
   } else {
@@ -424,7 +545,11 @@ export function NodeGraph({ className }: NodeGraphProps) {
 
   const onConnect: OnConnect = useCallback(
     (connection: Connection) => {
-      const next = addEdge(connection, edgesRef.current)
+      // Blender rule: one edge per input handle (replace existing wire on target handle)
+      const filtered = edgesRef.current.filter(
+        (e) => !(e.target === connection.target && (e.targetHandle || null) === (connection.targetHandle || null))
+      )
+      const next = addEdge(connection, filtered)
       commitEdges(next)
       publishStructure(nodesRef.current, nodesRef.current, next)
     },
@@ -617,9 +742,21 @@ export function NodeGraph({ className }: NodeGraphProps) {
 
     const handleNodeDataChanged = (e: CustomEvent) => {
       const { nodeId, data } = e.detail
-      updateNodes((nds) =>
-        nds.map((n) => (n.id === nodeId ? { ...n, data: { ...n.data, ...data } } : n))
-      )
+      const prev = nodesRef.current
+      const existing = prev.find((n) => n.id === nodeId)
+      if (!existing) return
+      const nextItem = { ...existing, data: { ...existing.data, ...data } } as Node<GraphNodeData>
+      const kinds = classifyNodeChanges([{ type: "replace", id: nodeId, item: nextItem } as NodeChange], prev)
+      const next = prev.map((n) => (n.id === nodeId ? nextItem : n))
+      commitNodes(next)
+      if (kinds.structural) {
+        publishStructure(prev, next, edgesRef.current)
+      } else if (kinds.params) {
+        pushParamValues(next, edgesRef.current)
+        layoutSnapshot()
+      } else if (kinds.layout) {
+        layoutSnapshot()
+      }
     }
 
     document.addEventListener("postProcessTypeChange", handleTypeChange as EventListener)
@@ -640,7 +777,7 @@ export function NodeGraph({ className }: NodeGraphProps) {
       document.removeEventListener("audioSourceChange", handleAudioSource as EventListener)
       document.removeEventListener("nodeDataChanged", handleNodeDataChanged as EventListener)
     }
-  }, [updateNodes])
+  }, [updateNodes, commitNodes, layoutSnapshot])
 
   const handleSaveCustomShader = useCallback(
     (nodeId: string, code: string) => {
@@ -713,6 +850,76 @@ export function NodeGraph({ className }: NodeGraphProps) {
           break
         case "frame":
           data = { type: "frame", label: "Group Frame", color: "default", width: 300, height: 200 }
+          break
+        case "shader_math":
+          data = { type: "shader_math", operation: "add", value1: 0.5, value2: 0.5 }
+          break
+        case "shader_vector_math":
+          data = { type: "shader_vector_math", operation: "add", vector1: [0, 0, 0], vector2: [0, 0, 0], scale: 1.0 }
+          break
+        case "shader_combine_xyz":
+          data = { type: "shader_combine_xyz", x: 0, y: 0, z: 0 }
+          break
+        case "shader_separate_xyz":
+          data = { type: "shader_separate_xyz", vector: [0, 0, 0] }
+          break
+        case "shader_combine_color":
+          data = { type: "shader_combine_color", mode: "rgb", red: 1, green: 1, blue: 1 }
+          break
+        case "shader_separate_color":
+          data = { type: "shader_separate_color", mode: "rgb", color: [1, 1, 1, 1] }
+          break
+        case "shader_mix":
+          data = {
+            type: "shader_mix",
+            dataType: "color",
+            blendMode: "mix",
+            factor: 0.5,
+            floatA: 0,
+            floatB: 1,
+            vectorA: [0, 0, 0],
+            vectorB: [1, 1, 1],
+            colorA: [0, 0, 0, 1],
+            colorB: [1, 1, 1, 1],
+          }
+          break
+        case "shader_map_range":
+          data = { type: "shader_map_range", interpolation: "linear", clamp: true, value: 0.5, fromMin: 0, fromMax: 1, toMin: 0, toMax: 1, steps: 4 }
+          break
+        case "shader_value":
+          data = { type: "shader_value", value: 1.0 }
+          break
+        case "shader_color":
+          data = { type: "shader_color", color: [0.8, 0.8, 0.8, 1.0] }
+          break
+        case "shader_tex_coord":
+          data = { type: "shader_tex_coord" }
+          break
+        case "shader_color_ramp":
+          data = {
+            type: "shader_color_ramp",
+            factor: 0.5,
+            interpolation: "linear",
+            stops: [
+              { id: "s0", position: 0.0, color: [0, 0, 0, 1] },
+              { id: "s1", position: 1.0, color: [1, 1, 1, 1] },
+            ],
+          }
+          break
+        case "shader_noise":
+          data = { type: "shader_noise", noiseType: "simplex", scale: 5.0, detail: 2.0, roughness: 0.5, distortion: 0.0 }
+          break
+        case "shader_principled_bsdf":
+          data = {
+            type: "shader_principled_bsdf",
+            baseColor: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+            ior: 1.45,
+            alpha: 1.0,
+            emissionColor: [0, 0, 0, 1],
+            emissionStrength: 0.0,
+          }
           break
         default:
           return

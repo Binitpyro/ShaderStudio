@@ -68,6 +68,35 @@ function SdfPrimitiveNodeComponent({ id, data, selected }: FlowNodeProps<SdfPrim
     updateData(primitiveType, { ...params, size: newSize })
   }
 
+  const handleHeightChange = (height: number) => {
+    updateData(primitiveType, { ...params, height })
+  }
+
+  const handleCapsuleEndChange = (end: "capsuleA" | "capsuleB", axis: 0 | 1 | 2, val: number) => {
+    const fallback: [number, number, number] = end === "capsuleA" ? [0, -0.6, 0] : [0, 0.6, 0]
+    const cur = params[end] ?? fallback
+    const next: [number, number, number] = [
+      axis === 0 ? val : cur[0],
+      axis === 1 ? val : cur[1],
+      axis === 2 ? val : cur[2],
+    ]
+    updateData(primitiveType, { ...params, [end]: next })
+  }
+
+  const handlePlaneNormalChange = (axis: 0 | 1 | 2, val: number) => {
+    const cur = params.planeNormal ?? [0, 1, 0]
+    const next: [number, number, number] = [
+      axis === 0 ? val : cur[0],
+      axis === 1 ? val : cur[1],
+      axis === 2 ? val : cur[2],
+    ]
+    updateData(primitiveType, { ...params, planeNormal: next })
+  }
+
+  const handlePlaneDistanceChange = (planeDistance: number) => {
+    updateData(primitiveType, { ...params, planeDistance })
+  }
+
   const row = (label: string, value: string, slider: React.ReactNode) => (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between">
@@ -107,9 +136,19 @@ function SdfPrimitiveNodeComponent({ id, data, selected }: FlowNodeProps<SdfPrim
         row("Radius", (params.radius ?? 1.0).toFixed(2),
           <Slider value={[params.radius ?? 1.0]} min={0.1} max={3.0} step={0.05} onValueChange={([v]) => handleRadiusChange(v)} />)}
 
-      {primitiveType === "box" &&
-        row("Half-extents", `${(params.size?.[0] ?? 0.8).toFixed(1)}, ${(params.size?.[1] ?? 0.8).toFixed(1)}`,
-          <Slider value={[params.size?.[0] ?? 0.8]} min={0.1} max={2.5} step={0.05} onValueChange={([v]) => handleBoxSizeChange(0, v)} />)}
+      {primitiveType === "box" && (
+        <div className="flex flex-col gap-1.5">
+          {(["X", "Y", "Z"] as const).map((axisLabel, axisIdx) => {
+            const val = (params.size ?? [0.8, 0.8, 0.8])[axisIdx] ?? 0.8
+            return (
+              <div key={axisLabel}>
+                {row(`Half-extent ${axisLabel}`, val.toFixed(2),
+                  <Slider value={[val]} min={0.1} max={2.5} step={0.05} onValueChange={([v]) => handleBoxSizeChange(axisIdx as 0 | 1 | 2, v)} />)}
+              </div>
+            )
+          })}
+        </div>
+      )}
 
       {primitiveType === "torus" && (
         <>
@@ -120,9 +159,52 @@ function SdfPrimitiveNodeComponent({ id, data, selected }: FlowNodeProps<SdfPrim
         </>
       )}
 
-      <div className="border-t border-line pt-2">
-        {row("Offset X", `${(params.offset?.[0] ?? 0).toFixed(1)}, ${(params.offset?.[1] ?? 0).toFixed(1)}`,
-          <Slider value={[params.offset?.[0] ?? 0]} min={-3.0} max={3.0} step={0.1} onValueChange={([v]) => handleOffsetChange(0, v)} />)}
+      {primitiveType === "cylinder" && (
+        <>
+          {row("Radius", (params.radius ?? 0.7).toFixed(2),
+            <Slider value={[params.radius ?? 0.7]} min={0.1} max={3.0} step={0.05} onValueChange={([v]) => handleRadiusChange(v)} />)}
+          {row("Half-height", (params.height ?? 1.0).toFixed(2),
+            <Slider value={[params.height ?? 1.0]} min={0.1} max={3.0} step={0.05} onValueChange={([v]) => handleHeightChange(v)} />)}
+        </>
+      )}
+
+      {primitiveType === "capsule" && (
+        <>
+          {row("Radius", (params.radius ?? 0.4).toFixed(2),
+            <Slider value={[params.radius ?? 0.4]} min={0.05} max={2.0} step={0.05} onValueChange={([v]) => handleRadiusChange(v)} />)}
+          {row("Start Y", (params.capsuleA?.[1] ?? -0.6).toFixed(2),
+            <Slider value={[params.capsuleA?.[1] ?? -0.6]} min={-2.5} max={2.5} step={0.05} onValueChange={([v]) => handleCapsuleEndChange("capsuleA", 1, v)} />)}
+          {row("End Y", (params.capsuleB?.[1] ?? 0.6).toFixed(2),
+            <Slider value={[params.capsuleB?.[1] ?? 0.6]} min={-2.5} max={2.5} step={0.05} onValueChange={([v]) => handleCapsuleEndChange("capsuleB", 1, v)} />)}
+        </>
+      )}
+
+      {primitiveType === "plane" && (
+        <>
+          {row("Distance", (params.planeDistance ?? 0.0).toFixed(2),
+            <Slider value={[params.planeDistance ?? 0.0]} min={-3.0} max={3.0} step={0.05} onValueChange={([v]) => handlePlaneDistanceChange(v)} />)}
+          {(["X", "Y", "Z"] as const).map((axisLabel, axisIdx) => {
+            const val = (params.planeNormal ?? [0, 1, 0])[axisIdx] ?? 0
+            return (
+              <div key={axisLabel}>
+                {row(`Normal ${axisLabel}`, val.toFixed(2),
+                  <Slider value={[val]} min={-1.0} max={1.0} step={0.05} onValueChange={([v]) => handlePlaneNormalChange(axisIdx as 0 | 1 | 2, v)} />)}
+              </div>
+            )
+          })}
+        </>
+      )}
+
+      <div className="flex flex-col gap-1.5 border-t border-line pt-2">
+        {(["X", "Y", "Z"] as const).map((axisLabel, axisIdx) => {
+          const val = (params.offset ?? [0, 0, 0])[axisIdx] ?? 0
+          return (
+            <div key={axisLabel}>
+              {row(`Offset ${axisLabel}`, val.toFixed(1),
+                <Slider value={[val]} min={-3.0} max={3.0} step={0.1} onValueChange={([v]) => handleOffsetChange(axisIdx as 0 | 1 | 2, v)} />)}
+            </div>
+          )
+        })}
       </div>
     </NodeShell>
   )

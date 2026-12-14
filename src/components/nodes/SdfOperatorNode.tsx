@@ -13,7 +13,9 @@ const OPERATOR_TYPES: Array<{ id: SdfOperatorType; label: string }> = [
   { id: "smooth_union", label: "Smooth Union" },
   { id: "union", label: "Union" },
   { id: "subtraction", label: "Subtract" },
+  { id: "smooth_subtraction", label: "S-Subtract" },
   { id: "intersection", label: "Intersect" },
+  { id: "smooth_intersection", label: "S-Intersect" },
   { id: "repetition", label: "Repeat" },
   { id: "twist", label: "Twist" },
 ]
@@ -45,9 +47,20 @@ function SdfOperatorNodeComponent({ id, data, selected }: FlowNodeProps<SdfOpera
     updateData(operatorType, { ...params, twistRate })
   }
 
+  const handleRepetitionChange = (axis: 0 | 1 | 2, val: number) => {
+    const cur = params.repetitionSpacing ?? [3, 3, 3]
+    const next: [number, number, number] = [
+      axis === 0 ? val : cur[0],
+      axis === 1 ? val : cur[1],
+      axis === 2 ? val : cur[2],
+    ]
+    updateData(operatorType, { ...params, repetitionSpacing: next })
+  }
+
   const isSmooth = operatorType.startsWith("smooth_")
   const isTwist = operatorType === "twist"
-  const isSingleInput = operatorType === "repetition" || operatorType === "twist"
+  const isRepetition = operatorType === "repetition"
+  const isSingleInput = isRepetition || isTwist
 
   return (
     <NodeShell
@@ -97,6 +110,23 @@ function SdfOperatorNodeComponent({ id, data, selected }: FlowNodeProps<SdfOpera
             <span className="num text-xs text-fg-muted">{(params.twistRate ?? 1.0).toFixed(2)}</span>
           </div>
           <Slider value={[params.twistRate ?? 1.0]} min={0.1} max={4.0} step={0.1} onValueChange={([v]) => handleTwistRateChange(v)} />
+        </div>
+      )}
+
+      {isRepetition && (
+        <div className="flex flex-col gap-1.5 border-t border-line pt-2">
+          {(["X", "Y", "Z"] as const).map((axisLabel, axisIdx) => {
+            const val = (params.repetitionSpacing ?? [3, 3, 3])[axisIdx] ?? 3
+            return (
+              <div key={axisLabel} className="flex flex-col gap-1">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs">Spacing {axisLabel}</Label>
+                  <span className="num text-xs text-fg-muted">{val.toFixed(1)}</span>
+                </div>
+                <Slider value={[val]} min={0.5} max={10.0} step={0.1} onValueChange={([v]) => handleRepetitionChange(axisIdx as 0 | 1 | 2, v)} />
+              </div>
+            )
+          })}
         </div>
       )}
     </NodeShell>
