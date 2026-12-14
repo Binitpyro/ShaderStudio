@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "shader-studio": {
+      "command": "node",
+      "args": ["scripts/mcp-server.js"]
+    },
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"]
+    }
+  }
+}
