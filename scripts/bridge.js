@@ -86,12 +86,11 @@ export function isSafePath(targetPath, rootDir) {
   if (!targetPath || typeof targetPath !== "string") return false
   if (!rootDir || typeof rootDir !== "string") return false
   if (targetPath.includes("\0")) return false // Null byte injection rejection
-  // Treat both slashes as separators: on POSIX resolve() does not split "..\x", but it is still a
-  // traversal attempt (and escapes on Windows), so reject any ".." segment outright.
-  if (targetPath.split(/[\\/]/).includes("..")) return false
 
   const resolvedRoot = resolve(rootDir)
-  const resolvedTarget = resolve(resolvedRoot, targetPath)
+  // Treat "\" as a separator on every OS: POSIX resolve() leaves "..\x" as one segment, which would
+  // pass the prefix check here yet escape the root once the path reaches Windows.
+  const resolvedTarget = resolve(resolvedRoot, targetPath.replace(/\\/g, "/"))
   const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep
 
   const isWindows = process.platform === "win32"
