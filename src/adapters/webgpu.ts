@@ -1,3 +1,4 @@
+import { CAMERA_POS_NAMES, VIEW_MATRIX_NAMES, PROJ_MATRIX_NAMES } from "./cameraUniformNames"
 import type {
   RenderAdapter,
   PerfMetrics,
@@ -562,9 +563,9 @@ export class WebGPUAdapter implements RenderAdapter {
       envRotation: pick("envRotation", "u_envRotation"),
       color: pick("color", "u_color"),
       resolution: pick("resolution", "u_resolution"),
-      cameraPos: pick("u_camera_pos", "camera_pos", "u_cam_pos", "cam_pos", "u_cameraPos", "cameraPos"),
-      viewMatrix: pick("u_view_matrix", "view_matrix", "u_viewMatrix", "viewMatrix", "u_view", "view"),
-      projMatrix: pick("u_proj_matrix", "proj_matrix", "u_projMatrix", "projMatrix", "u_proj", "proj", "u_projection", "projection"),
+      cameraPos: pick(...CAMERA_POS_NAMES),
+      viewMatrix: pick(...VIEW_MATRIX_NAMES),
+      projMatrix: pick(...PROJ_MATRIX_NAMES),
     }
   }
 

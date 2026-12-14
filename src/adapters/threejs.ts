@@ -1,3 +1,4 @@
+import { CAMERA_POS_NAMES, VIEW_MATRIX_NAMES, PROJ_MATRIX_NAMES } from "./cameraUniformNames"
 import * as THREE from "three"
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js"
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js"
@@ -1234,21 +1235,21 @@ export class ThreeJSAdapter implements RenderAdapter {
 
   private bindCameraUniforms(uniforms: Record<string, { value: any }>, cam: THREE.Camera) {
     cam.updateMatrixWorld()
-    for (const k of ["u_camera_pos", "camera_pos", "u_cam_pos", "cam_pos", "u_cameraPos", "cameraPos"]) {
+    for (const k of CAMERA_POS_NAMES) {
       const slot = uniforms[k]
       if (slot) {
         if (slot.value instanceof THREE.Vector3) slot.value.copy(cam.position)
         else slot.value = cam.position.clone()
       }
     }
-    for (const k of ["u_view_matrix", "view_matrix", "u_viewMatrix"]) {
+    for (const k of VIEW_MATRIX_NAMES) {
       const slot = uniforms[k]
       if (slot) {
         if (slot.value instanceof THREE.Matrix4) slot.value.copy(cam.matrixWorldInverse)
         else slot.value = cam.matrixWorldInverse.clone()
       }
     }
-    for (const k of ["u_proj_matrix", "proj_matrix", "u_projMatrix", "u_proj", "proj", "u_projection", "projection"]) {
+    for (const k of PROJ_MATRIX_NAMES) {
       const slot = uniforms[k]
       if (slot) {
         if (slot.value instanceof THREE.Matrix4) slot.value.copy(cam.projectionMatrix)

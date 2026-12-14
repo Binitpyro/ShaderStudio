@@ -1,3 +1,4 @@
+import { CAMERA_POS_NAMES, VIEW_MATRIX_NAMES, PROJ_MATRIX_NAMES } from "./cameraUniformNames"
 import type {
   RenderAdapter,
   PerfMetrics,
@@ -662,9 +663,9 @@ export class WebGL2Adapter implements RenderAdapter {
     f.envRot = this.findUniformLoc("envRotation") || this.findUniformLoc("u_envRotation")
     f.shadow.map = this.getUniformLoc("u_shadowMap"); f.shadow.moments = this.getUniformLoc("u_shadowMoments"); f.shadow.cube = this.getUniformLoc("u_shadowCubeMap")
     f.shadow.lightVP = this.getUniformLoc("u_lightVP"); f.shadow.params = this.getUniformLoc("u_shadowParams"); f.shadow.enabled = this.getUniformLoc("u_shadowEnabled")
-    f.cameraPos = this.findUniformLoc("u_camera_pos") || this.findUniformLoc("camera_pos") || this.findUniformLoc("u_camPos") || this.findUniformLoc("u_cameraPos")
-    f.viewMatrix = this.findUniformLoc("u_view_matrix") || this.findUniformLoc("view_matrix") || this.findUniformLoc("u_viewMatrix") || this.findUniformLoc("u_view")
-    f.projMatrix = this.findUniformLoc("u_proj_matrix") || this.findUniformLoc("proj_matrix") || this.findUniformLoc("u_projMatrix") || this.findUniformLoc("u_proj") || this.findUniformLoc("u_projection")
+    f.cameraPos = this.firstUniformLoc(CAMERA_POS_NAMES)
+    f.viewMatrix = this.firstUniformLoc(VIEW_MATRIX_NAMES)
+    f.projMatrix = this.firstUniformLoc(PROJ_MATRIX_NAMES)
     for (const b of this.boundTextureList) this.findUniformLoc(b.name)
     for (const q of this.queueTextures) this.findUniformLoc(q.name) || this.findUniformLoc("u_texture")
     for (const name of this.authoritativeUniforms.keys()) this.findUniformLoc(name)
@@ -680,6 +681,11 @@ export class WebGL2Adapter implements RenderAdapter {
   }
 
   /** Looks up name, u_name or name-without-u_; memoised (misses too) until the next link. */
+  private firstUniformLoc(names: readonly string[]): WebGLUniformLocation | null {
+    for (const n of names) { const loc = this.findUniformLoc(n); if (loc) return loc }
+    return null
+  }
+
   private findUniformLoc(name: string): WebGLUniformLocation | null {
     const memo = this.resolvedLocs.get(name)
     if (memo !== undefined) return memo
