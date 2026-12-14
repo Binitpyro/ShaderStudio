@@ -185,6 +185,10 @@ npm run build:all
 
 `npm run build` runs only the TypeScript check and the Vite bundle (`tsc -b && vite build`). It does not rebuild the WebAssembly package.
 
+#### Double-click scripts (Windows)
+- `dev.bat` starts a dev session: installs dependencies on first run, runs `npm run dev` and opens the browser.
+- `build-exe.bat` builds `ShaderStudio.exe` (`npm run build:exe`) and shows it in Explorer. It needs Rust installed.
+
 #### 2. Standalone Windows Executable (.exe)
 `npm run build:exe` compiles `crates/shaderstudio_desktop` into a **single, portable, zero-dependency `ShaderStudio.exe`** that embeds all HTML, CSS, JavaScript, and WebAssembly assets in-memory. The executable is written to the repository root as `ShaderStudio.exe`:
 ```bash
@@ -208,6 +212,17 @@ The Tauri shell runs the same Vite frontend in a native window:
 * `npm run tauri:build`: runs `tauri build`, which first runs `npm run build` (`beforeBuildCommand`). The bundled frontend is read from `dist/`.
 
 Project save and open go through native file dialogs. Project paths must end in `.shaderstudio` or `.json`, and double extensions such as `evil.exe.json` are rejected. A file is read or written only if it was picked in a dialog during that session, plus the app's default `Documents/ShaderStudio/untitled.shaderstudio` path (`src-tauri/src/commands/fs_dialog.rs`).
+
+---
+
+## 🔑 Setting Up the In-App AI Copilot
+
+Open the **Copilot** tab in the left activity bar, then:
+1. Pick a provider: Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio or a custom OpenAI-compatible endpoint.
+2. Cloud providers: paste your key into **API key**. Keys stay in memory for the session only, unless you turn on **Remember keys on this device**, which stores them in this browser's local storage.
+3. Local providers (Ollama, LM Studio, custom): check the **Endpoint URL**. No key is needed.
+
+If a local server blocks browser requests (CORS), the app retries through the bridge (`npm run bridge`). The bridge only reaches local ports 11434, 1234 and 8080. For any other port, start it with `SHADER_STUDIO_PROXY_LOCAL_PORTS=<port>`, and the Copilot tells you so if it is blocked.
 
 ---
 

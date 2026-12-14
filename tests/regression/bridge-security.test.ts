@@ -607,6 +607,14 @@ describe("Local bridge RPC security (scripts/bridge.js)", () => {
       }
       expect((await post("/api/ai/proxy", {}, auth)).status).toBe(400)
     })
+
+    it("tells the user how to unblock a refused local port", async () => {
+      const res = await post("/api/ai/proxy", { targetUrl: "http://localhost:5000/v1/chat/completions" }, auth)
+      expect(res.status).toBe(403)
+      expect((await res.json()).error).toBe(
+        "The bridge blocks local port 5000. Restart it with SHADER_STUDIO_PROXY_LOCAL_PORTS=5000, or enable CORS on that server."
+      )
+    })
   })
 
   describe("WebSocket upgrade auth and agent RPC relay", () => {

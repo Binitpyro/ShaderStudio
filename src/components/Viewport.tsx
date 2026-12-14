@@ -12,6 +12,9 @@ import { viewportCapture } from "@/utils/frameCapture"
 import { VideoLoopRecorderModal } from "./VideoLoopRecorderModal"
 import { renderCoordinator } from "@/core/renderCoordinator"
 import { useTransportStore, type ResolutionScale } from "@/stores/transportStore"
+import { useViewportModeStore } from "@/stores/viewportModeStore"
+import { OrientationGizmo } from "./OrientationGizmo"
+import { Sparkles, Box, Maximize2 } from "lucide-react"
 
 interface ViewportProps { className?: string }
 
@@ -52,6 +55,9 @@ function wrapAdapterForRedraw(adapter: RenderAdapter): () => void {
 
 function effectiveDprFor(scale: ResolutionScale): number {
   const hostDpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1
+  if (scale === "auto") {
+    return useTransportStore.getState().getEffectiveDpr(hostDpr)
+  }
   return scale === "native" ? Math.min(hostDpr, 2.0) : Math.min(Number(scale) || 1.0, 2.0)
 }
 
@@ -63,6 +69,7 @@ export function Viewport({ className }: ViewportProps) {
   const recompileTrigger = useProjectStore((state) => state.recompileTrigger)
   const activeBackend = useProjectStore((state) => state.activeBackend)
   const renderQueue = useProjectStore((state) => state.renderQueue)
+  const shaderSource = useProjectStore((state) => state.shaderSource)
   const environmentSettings = useProjectStore((state) => state.environmentSettings)
   const resolutionScale = useTransportStore((state) => state.resolutionScale)
   const renderSettings = useRenderSettingsStore((state) => state.settings)
@@ -72,6 +79,81 @@ export function Viewport({ className }: ViewportProps) {
   const autoFallbackRef = useRef<string | null>(null)
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null)
   const [isVideoModalOpen, setIsVideoModalOpen] = useState(false)
+
+  // Viewport mode & camera orbit store
+  const mode = useViewportModeStore((state) => state.mode)
+  const setMode = useViewportModeStore((state) => state.setMode)
+  const panOffset = useViewportModeStore((state) => state.panOffset)
+  const canvasZoom = useViewportModeStore((state) => state.canvasZoom)
+  const orbit = useViewportModeStore((state) => state.orbit)
+  const pan = useViewportModeStore((state) => state.pan)
+  const reset = useViewportModeStore((state) => state.reset)
+
+  const isPointerDownRef = useRef(false)
+  const isPanModeRef = useRef(false)
+  const lastPointerRef = useRef({ x: 0, y: 0 })
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.button !== 1) return
+    const target = e.target as HTMLElement
+    if (
+      target.closest("button") ||
+      target.closest("[data-testid='orientation-gizmo']") ||
+      target.closest("[data-testid='viewport-mode-toggle']")
+    ) {
+      return
+    }
+
+    isPointerDownRef.current = true
+    isPanModeRef.current = e.button === 1 || e.shiftKey
+    lastPointerRef.current = { x: e.clientX, y: e.clientY }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {}
+    renderCoordinator.requestRender()
+  }
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isPointerDownRef.current) return
+    const dx = e.clientX - lastPointerRef.current.x
+    const dy = e.clientY - lastPointerRef.current.y
+    lastPointerRef.current = { x: e.clientX, y: e.clientY }
+
+    const currentMode = useViewportModeStore.getState().mode
+    if (currentMode === "fullscreen_canvas" || isPanModeRef.current) {
+      pan(dx, dy)
+    } else {
+      orbit(-dx * 0.008, dy * 0.008)
+    }
+    renderCoordinator.requestRender()
+  }
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isPointerDownRef.current) {
+      isPointerDownRef.current = false
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      } catch {}
+    }
+  }
+
+  // Wheel zoom handling with passive: false so preventDefault() stops window scroll
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const delta = e.deltaY * 0.001
+      useViewportModeStore.getState().zoom(delta)
+      renderCoordinator.requestRender()
+    }
+
+    container.addEventListener("wheel", handleWheel, { passive: false })
+    return () => {
+      container.removeEventListener("wheel", handleWheel)
+    }
+  }, [])
 
   // Fallback banner: only for real device loss/exhaustion or a failed mount, never for a manual backend switch.
   useEffect(() => {
@@ -163,9 +245,9 @@ export function Viewport({ className }: ViewportProps) {
     if (recompileTrigger === prevRecompileRef.current) return
     prevRecompileRef.current = recompileTrigger
     const shaderSource = useProjectStore.getState().shaderSource
-    if (shaderSource && adapterRef.current) {
+    if (adapterRef.current) {
       performanceTelemetry.recordRecompile()
-      adapterRef.current.recompileShader(shaderSource)
+      adapterRef.current.recompileShader(shaderSource || "")
     }
   }, [recompileTrigger])
 
@@ -230,6 +312,61 @@ export function Viewport({ className }: ViewportProps) {
     return () => { observer.disconnect() }
   }, [resolutionScale])
 
+  // Dynamic Resolution Scaling (DRS) feedback loop
+  useEffect(() => {
+    if (resolutionScale !== "auto") return
+
+    let highLatencyCount = 0
+    let lowLatencyCount = 0
+    const hostDpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1
+    const maxDpr = Math.min(hostDpr, 2.0)
+
+    const unsubscribe = renderCoordinator.onMetrics((metrics) => {
+      if (!metrics.isPlaying) return
+      const frameMs = metrics.frameTimeMs
+      if (frameMs > 22) { // < ~45 FPS
+        highLatencyCount++
+        lowLatencyCount = 0
+        if (highLatencyCount >= 30) {
+          highLatencyCount = 0
+          const current = useTransportStore.getState().currentAutoDpr
+          const next = Math.max(0.5, Number((current - 0.25).toFixed(2)))
+          if (next !== current) {
+            useTransportStore.getState().setAutoDpr(next)
+            const rect = containerRef.current?.getBoundingClientRect()
+            if (rect && adapterRef.current) {
+              adapterRef.current.resize(rect.width, rect.height, next)
+              renderCoordinator.requestRender()
+            }
+          }
+        }
+      } else if (frameMs < 14 && frameMs > 0) { // > ~70 FPS
+        lowLatencyCount++
+        highLatencyCount = 0
+        if (lowLatencyCount >= 60) {
+          lowLatencyCount = 0
+          const current = useTransportStore.getState().currentAutoDpr
+          const next = Math.min(maxDpr, Number((current + 0.25).toFixed(2)))
+          if (next !== current) {
+            useTransportStore.getState().setAutoDpr(next)
+            const rect = containerRef.current?.getBoundingClientRect()
+            if (rect && adapterRef.current) {
+              adapterRef.current.resize(rect.width, rect.height, next)
+              renderCoordinator.requestRender()
+            }
+          }
+        }
+      } else {
+        highLatencyCount = 0
+        lowLatencyCount = 0
+      }
+    })
+
+    return () => {
+      unsubscribe()
+    }
+  }, [resolutionScale])
+
   // Audio-modulation pre-render hook. The binding list is rebuilt only when bindings change; the
   // per-frame path does lookups and one updateUniform per binding without allocating.
   useEffect(() => {
@@ -290,7 +427,17 @@ export function Viewport({ className }: ViewportProps) {
   const showComputeFallbackBanner = hasCompute && activeBackend !== "webgpu"
 
   return (
-    <div ref={containerRef} className={cn("h-full w-full overflow-hidden relative", className)}>
+    <div
+      ref={containerRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      className={cn(
+        "h-full w-full overflow-hidden relative select-none cursor-grab active:cursor-grabbing",
+        className
+      )}
+    >
       {/* Non-blocking Device Lost Recovery Overlay */}
       {deviceLost && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-xs">
@@ -326,7 +473,58 @@ export function Viewport({ className }: ViewportProps) {
           <span>Compute Pipeline active — Switch to WebGPU for native simulation</span>
         </div>
       )}
-      <canvas key={activeBackend} ref={canvasRef} className="h-full w-full block" style={{ display: "block" }} />
+
+      {/* Empty workspace canvas hint */}
+      {!shaderSource && !renderQueue && (
+        <div data-testid="empty-viewport-hint" className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center p-6 text-center select-none">
+          <div className="flex size-12 items-center justify-center rounded-xl bg-panel-alt/60 border border-line/60 mb-3 text-fg-muted shadow-sm backdrop-blur-xs">
+            <Sparkles className="size-6 text-brand-text/70" />
+          </div>
+          <h4 className="text-sm font-medium text-fg">Empty Workspace</h4>
+          <p className="mt-1 max-w-xs text-xs text-fg-muted leading-relaxed">
+            Write shader code in the editor or prompt the Copilot to generate a custom shader.
+          </p>
+        </div>
+      )}
+
+      {/* 2D Canvas Viewport in Fullscreen Canvas mode / 3D Canvas Viewport */}
+      <canvas
+        key={activeBackend}
+        ref={canvasRef}
+        className="h-full w-full block transition-transform duration-75 ease-out"
+        style={
+          mode === "fullscreen_canvas"
+            ? {
+                display: "block",
+                transform: `translate3d(${panOffset[0]}px, ${panOffset[1]}px, 0px) scale(${canvasZoom})`,
+                transformOrigin: "center center",
+              }
+            : {
+                display: "block",
+              }
+        }
+      />
+
+      {/* 2D Pan/Zoom Badge in Fullscreen Canvas mode */}
+      {mode === "fullscreen_canvas" && (
+        <div className="absolute bottom-2 left-2 z-20 flex items-center gap-2 bg-card/85 backdrop-blur px-2.5 py-1 rounded text-xs text-muted-foreground border border-border/50 shadow-xs select-none">
+          <span>Canvas: {Math.round(canvasZoom * 100)}%</span>
+          {(canvasZoom !== 1.0 || panOffset[0] !== 0 || panOffset[1] !== 0) && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e?.stopPropagation?.()
+                reset()
+                renderCoordinator.requestRender()
+              }}
+              className="text-[11px] text-primary hover:underline cursor-pointer ml-1"
+              title="Reset 2D canvas pan & zoom"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      )}
       <PerfOverlay className="absolute" />
       <div className="absolute bottom-2 right-2 z-20 flex items-center gap-1.5">
         <button
@@ -339,6 +537,54 @@ export function Viewport({ className }: ViewportProps) {
         <ScreenshotButton canvasRef={canvasRef} />
       </div>
       <VideoLoopRecorderModal isOpen={isVideoModalOpen} onClose={() => setIsVideoModalOpen(false)} />
+
+      {/* Viewport Mode switch toggle pill ('3D Object' vs 'Fullscreen Canvas') */}
+      <div
+        data-testid="viewport-mode-toggle"
+        className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center bg-card/85 backdrop-blur-md border border-border/60 rounded-full p-0.5 shadow-md select-none"
+      >
+        <button
+          type="button"
+          onClick={(e) => {
+            e?.stopPropagation?.()
+            setMode("3d_object")
+            renderCoordinator.requestRender()
+          }}
+          className={cn(
+            "flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all cursor-pointer",
+            mode === "3d_object"
+              ? "bg-primary text-primary-foreground shadow-xs font-semibold"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+          title="3D Object Viewport: Orbit camera around 3D mesh"
+        >
+          <Box className="w-3.5 h-3.5" />
+          <span>3D Object</span>
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e?.stopPropagation?.()
+            setMode("fullscreen_canvas")
+            renderCoordinator.requestRender()
+          }}
+          className={cn(
+            "flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all cursor-pointer",
+            mode === "fullscreen_canvas"
+              ? "bg-primary text-primary-foreground shadow-xs font-semibold"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+          title="Fullscreen Canvas: Edge-to-edge screen-space canvas with 2D pan and zoom"
+        >
+          <Maximize2 className="w-3.5 h-3.5" />
+          <span>Fullscreen Canvas</span>
+        </button>
+      </div>
+
+      {/* Blender-style 3D coordinate orientation gizmo in top right (visible in 3D Object mode) */}
+      {mode === "3d_object" && (
+        <OrientationGizmo className="absolute top-3 right-3 z-30" />
+      )}
     </div>
   )
 }

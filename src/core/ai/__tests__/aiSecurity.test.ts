@@ -40,6 +40,26 @@ describe("local-endpoint proxy fallback authenticates to the bridge", () => {
     expect(String(url)).toContain("/api/ai/proxy")
     expect((init as RequestInit).headers).toMatchObject({ Authorization: "Bearer proxy-token" })
   })
+
+  it("surfaces the bridge's refusal message instead of a generic network error", async () => {
+    const msg = "The bridge blocks local port 5000. Restart it with SHADER_STUDIO_PROXY_LOCAL_PORTS=5000, or enable CORS on that server."
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ ok: false, status: 403, json: async () => ({ error: msg }) })
+    vi.stubGlobal("fetch", fetchMock)
+    const settings = useAISettingsStore.getState()
+    await expect(
+      dispatchAICall("custom", [{ role: "user", content: "hi" }], { ...settings, endpoints: { ...settings.endpoints, custom: "http://localhost:5000/v1" } })
+    ).rejects.toThrow(msg)
+  })
+
+  it("still throws the original error when the bridge isn't running", async () => {
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch")).mockRejectedValueOnce(new TypeError("bridge down"))
+    vi.stubGlobal("fetch", fetchMock)
+    const settings = useAISettingsStore.getState()
+    await expect(dispatchAICall("ollama", [{ role: "user", content: "hi" }], settings)).rejects.toThrow("Failed to fetch")
+  })
 })
 
 describe("API keys are persisted only when the user opts in", () => {

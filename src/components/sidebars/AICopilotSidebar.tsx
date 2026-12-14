@@ -241,6 +241,9 @@ export function AICopilotSidebar() {
               {currentSession.status === "success" ? "Done" : currentSession.status === "error" ? "Failed" : "In progress"}
             </Badge>
           </div>
+          {currentSession.status === "error" && currentSession.errorMessage && (
+            <p role="alert" className="rounded-md bg-danger-soft p-2 text-xs text-danger">{currentSession.errorMessage}</p>
+          )}
           <ol className="flex flex-col gap-2">
             {currentSession.steps.map((step) => (
               <li key={step.stepNumber} className="flex flex-col gap-1.5 rounded-lg bg-raised p-2.5 text-xs">

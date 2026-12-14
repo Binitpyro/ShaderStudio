@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from "vitest"
-import { render, screen, fireEvent, act } from "@testing-library/react"
+import { render, screen, fireEvent, act, within } from "@testing-library/react"
 import { useAISettingsStore } from "../aiSettingsStore"
 import { AICopilotSidebar } from "@/components/sidebars/AICopilotSidebar"
 
@@ -38,5 +38,23 @@ describe("legacy API key migration", () => {
       fireEvent.click(screen.getByText("Dismiss"))
     })
     expect(screen.queryByText(/Saved API keys were cleared/)).toBeNull()
+  })
+})
+
+describe("Copilot shows why a run failed", () => {
+  it("renders the session's error message under the Failed badge", async () => {
+    const { useCopilotSessionStore } = await import("@/stores/copilotSessionStore")
+    const msg = "The bridge blocks local port 5000. Restart it with SHADER_STUDIO_PROXY_LOCAL_PORTS=5000, or enable CORS on that server."
+    act(() => {
+      useCopilotSessionStore.setState({
+        currentSession: { status: "error", errorMessage: msg, steps: [] } as never,
+      })
+    })
+    const { container, unmount } = render(<AICopilotSidebar />)
+    const view = within(container)
+    expect(view.getByText("Failed")).toBeTruthy()
+    expect(view.getByRole("alert").textContent).toBe(msg)
+    unmount()
+    act(() => { useCopilotSessionStore.setState({ currentSession: null }) })
   })
 })

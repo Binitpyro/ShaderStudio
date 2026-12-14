@@ -42,19 +42,15 @@ function logError(message) {
 }
 
 function runCommand(command, args, cwd = ROOT) {
-  const isWindows = process.platform === "win32";
-  let cmd = command;
-  if (isWindows && (command === "npm" || command === "npx")) {
-    cmd = `${command}.cmd`;
-  }
-
-  console.log(`  ${colors.dim}$ ${command} ${args.join(" ")}${colors.reset}`);
+  const line = [command, ...args].join(" ");
+  console.log(`  ${colors.dim}$ ${line}${colors.reset}`);
   const startTime = Date.now();
-  
-  let res = spawnSync(cmd, args, { cwd, stdio: "inherit", shell: isWindows });
-  if (res.error && isWindows) {
-    res = spawnSync(command, args, { cwd, stdio: "inherit", shell: true });
-  }
+
+  // Windows needs a shell to run npm.cmd/npx.cmd. Hand it one command string: passing an args array with
+  // shell: true is deprecated (DEP0190). Safe because every caller passes fixed arguments without spaces.
+  const res = process.platform === "win32"
+    ? spawnSync(line, { cwd, stdio: "inherit", shell: true })
+    : spawnSync(command, args, { cwd, stdio: "inherit" });
 
   const duration = ((Date.now() - startTime) / 1000).toFixed(2);
   if (res.status !== 0) {

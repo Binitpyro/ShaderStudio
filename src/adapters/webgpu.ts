@@ -56,6 +56,7 @@ import shadowDepthWgsl from "../shaders/fidelity/shadow_depth.wgsl?raw"
 import gbufferWgsl from "../shaders/fidelity/gbuffer.wgsl?raw"
 import skyWgsl from "../shaders/fidelity/sky.wgsl?raw"
 import { DEFAULT_RENDER_SETTINGS } from "@/stores/renderSettingsStore"
+import { useViewportModeStore } from "@/stores/viewportModeStore"
 
 export { getComputePresetCode }
 
@@ -82,9 +83,7 @@ import {
   type GeometryKey, getVerticesForGeometry, setLookAtMatrix, setRotationMatrix, multiplyMatricesInto,
   setPerspectiveMatrixWebGPU, halton, setTexMeta,
 } from "./math"
-// Fixed camera: shared constants, no per-frame array literals.
-const CAM_EYE: [number, number, number] = [0, 2, 4]
-const CAM_TARGET: [number, number, number] = [0, 0, 0]
+// Camera up vector constant
 const CAM_UP: [number, number, number] = [0, 1, 0]
 
 export { createLookAtMatrix, createRotationMatrix, multiplyMatrices } from "./math"
@@ -187,6 +186,9 @@ interface FrameFields {
   envRotation: number
   color: number
   resolution: number
+  cameraPos: number
+  viewMatrix: number
+  projMatrix: number
 }
 
 interface UniformResources {
@@ -429,9 +431,23 @@ export class WebGPUAdapter implements RenderAdapter {
   private cpuUniformView: DataView | null = null
   private cachedUniformValues = new Map<string, UniformValue>()
   // Field offsets for the per-frame writes, resolved once per compile (never looked up by name in the frame loop).
-  private frameFields: FrameFields = { mvp: -1, time: -1, audio: [], envExposure: -1, envRotation: -1, color: -1, resolution: -1 }
+  private frameFields: FrameFields = {
+    mvp: -1,
+    time: -1,
+    audio: [],
+    envExposure: -1,
+    envRotation: -1,
+    color: -1,
+    resolution: -1,
+    cameraPos: -1,
+    viewMatrix: -1,
+    projMatrix: -1,
+  }
   private mvpView: Float32Array | null = null
   private timeView: Float32Array | null = null
+  private cameraPosView: Float32Array | null = null
+  private viewMatrixView: Float32Array | null = null
+  private projMatrixView: Float32Array | null = null
   private uniformDirtyMin = Infinity
   private uniformDirtyMax = 0
   private audioShadow = new Uint8Array(1024)
@@ -540,6 +556,9 @@ export class WebGPUAdapter implements RenderAdapter {
       envRotation: pick("envRotation", "u_envRotation"),
       color: pick("color", "u_color"),
       resolution: pick("resolution", "u_resolution"),
+      cameraPos: pick("u_camera_pos", "camera_pos", "u_cam_pos", "cam_pos", "u_cameraPos", "cameraPos"),
+      viewMatrix: pick("u_view_matrix", "view_matrix", "u_viewMatrix", "viewMatrix", "u_view", "view"),
+      projMatrix: pick("u_proj_matrix", "proj_matrix", "u_projMatrix", "projMatrix", "u_proj", "proj", "u_projection", "projection"),
     }
   }
 
@@ -567,6 +586,29 @@ export class WebGPUAdapter implements RenderAdapter {
       writeUniformValue(layout, view, colorField.name, { type: "color", value: [0.4, 0.6, 0.9] })
     }
 
+    // Seed dynamic camera uniforms if present
+    const vp = useViewportModeStore.getState()
+    const camPos = vp.getCameraPosition()
+    const tgtPos = vp.target
+    const aspect = this.canvas ? this.canvas.width / (this.canvas.height || 1) : 1
+    const pMat = setPerspectiveMatrixWebGPU(new Float32Array(16), Math.PI / 4, aspect, 0.1, 100)
+    const vMat = setLookAtMatrix(new Float32Array(16), camPos, tgtPos, CAM_UP)
+    for (const name of ["u_camera_pos", "camera_pos", "u_cam_pos"]) {
+      if (layout.fields[name] && !storeValues[name] && !this.cachedUniformValues.has(name)) {
+        writeUniformValue(layout, view, name, { type: "vec3", value: camPos })
+      }
+    }
+    for (const name of ["u_view_matrix", "view_matrix", "u_view"]) {
+      if (layout.fields[name] && !storeValues[name] && !this.cachedUniformValues.has(name)) {
+        writeUniformValue(layout, view, name, { type: "mat4", value: Array.from(vMat) })
+      }
+    }
+    for (const name of ["u_proj_matrix", "proj_matrix", "u_proj"]) {
+      if (layout.fields[name] && !storeValues[name] && !this.cachedUniformValues.has(name)) {
+        writeUniformValue(layout, view, name, { type: "mat4", value: Array.from(pMat) })
+      }
+    }
+
     device.queue.writeBuffer(buffer, 0, cpu)
     return { layout, buffer, cpu, view }
   }
@@ -581,6 +623,9 @@ export class WebGPUAdapter implements RenderAdapter {
     this.frameFields = this.resolveFrameFields(res.layout)
     this.mvpView = this.frameFields.mvp >= 0 ? new Float32Array(res.cpu, this.frameFields.mvp, 16) : null
     this.timeView = this.frameFields.time >= 0 ? new Float32Array(res.cpu, this.frameFields.time, 1) : null
+    this.cameraPosView = this.frameFields.cameraPos >= 0 ? new Float32Array(res.cpu, this.frameFields.cameraPos, 3) : null
+    this.viewMatrixView = this.frameFields.viewMatrix >= 0 ? new Float32Array(res.cpu, this.frameFields.viewMatrix, 16) : null
+    this.projMatrixView = this.frameFields.projMatrix >= 0 ? new Float32Array(res.cpu, this.frameFields.projMatrix, 16) : null
     this.uniformDirtyMin = Infinity
     this.uniformDirtyMax = 0
     if (old && old !== res.buffer) { try { old.destroy() } catch {} }
@@ -1434,9 +1479,12 @@ export class WebGPUAdapter implements RenderAdapter {
     const seconds = time / 1000
     this.angleX = seconds * 0.6
     this.angleY = seconds * 0.9
+    const vpState = useViewportModeStore.getState()
+    const cameraPos = vpState.getCameraPosition()
+    const targetPos = vpState.target
     const aspect = this.canvas.width / (this.canvas.height || 1)
     setPerspectiveMatrixWebGPU(this.projMatrix, Math.PI / 4, aspect, 0.1, 100)
-    setLookAtMatrix(this.viewMatrix, CAM_EYE, CAM_TARGET, CAM_UP)
+    setLookAtMatrix(this.viewMatrix, cameraPos, targetPos, CAM_UP)
     const p8 = this.projMatrix[8], p9 = this.projMatrix[9]
     // View-projection WITHOUT jitter drives every screen-space effect (sub-pixel jitter is irrelevant there).
     multiplyMatricesInto(this.vpMatrix, this.projMatrix, this.viewMatrix)
@@ -1481,6 +1529,40 @@ export class WebGPUAdapter implements RenderAdapter {
       if (rf >= 0 && this.cpuUniformView) {
         if (this.setCpuFloat(rf, this.canvas.width)) this.markUniformDirty(rf, 4)
         if (this.setCpuFloat(rf + 4, this.canvas.height)) this.markUniformDirty(rf + 4, 4)
+      }
+      if (this.cameraPosView) {
+        if (
+          this.cameraPosView[0] !== cameraPos[0] ||
+          this.cameraPosView[1] !== cameraPos[1] ||
+          this.cameraPosView[2] !== cameraPos[2]
+        ) {
+          this.cameraPosView[0] = cameraPos[0]
+          this.cameraPosView[1] = cameraPos[1]
+          this.cameraPosView[2] = cameraPos[2]
+          this.markUniformDirty(this.frameFields.cameraPos, 12)
+        }
+      }
+      if (this.viewMatrixView) {
+        let differs = false
+        const v = this.viewMatrix
+        for (let i = 0; i < 16; i++) {
+          if (this.viewMatrixView[i] !== v[i]) { differs = true; break }
+        }
+        if (differs) {
+          this.viewMatrixView.set(v)
+          this.markUniformDirty(this.frameFields.viewMatrix, 64)
+        }
+      }
+      if (this.projMatrixView) {
+        let differs = false
+        const p = this.projMatrix
+        for (let i = 0; i < 16; i++) {
+          if (this.projMatrixView[i] !== p[i]) { differs = true; break }
+        }
+        if (differs) {
+          this.projMatrixView.set(p)
+          this.markUniformDirty(this.frameFields.projMatrix, 64)
+        }
       }
       this.flushUniforms()
     }
@@ -1644,6 +1726,12 @@ export class WebGPUAdapter implements RenderAdapter {
         this.statTriangles += vertexCount / 3
         t1 = nowMs(); timings.lighting = t1 - t; t = t1
       }
+    } else if (!this.hasCompute) {
+      const renderPass = commandEncoder.beginRenderPass({
+        colorAttachments: [{ view: targetView, clearValue: BG_CLEAR, loadOp: "clear", storeOp: "store" }],
+      })
+      this.drawBackground(renderPass, false)
+      renderPass.end()
     }
 
     if (usePostProcess) {
@@ -1792,7 +1880,8 @@ export class WebGPUAdapter implements RenderAdapter {
     d[FX_DOF] = df.focalDistance; d[FX_DOF + 1] = df.aperture; d[FX_DOF + 2] = this.dofMaxBlur
     d[FX_DOF + 3] = df.bokehShape === "hexagon" || df.bokehShape === "hexagonal" ? 1 : df.bokehShape === "octagon" || df.bokehShape === "octagonal" ? 2 : 0
     d[FX_MISC] = DEBUG_CODES[this.gBufferDebugView] ?? 0
-    d[FX_EYE] = CAM_EYE[0]; d[FX_EYE + 1] = CAM_EYE[1]; d[FX_EYE + 2] = CAM_EYE[2]
+    const camPos = useViewportModeStore.getState().getCameraPosition()
+    d[FX_EYE] = camPos[0]; d[FX_EYE + 1] = camPos[1]; d[FX_EYE + 2] = camPos[2]
     this.device.queue.writeBuffer(this.fxUniformBuffer, 0, d)
   }
 
@@ -1808,7 +1897,8 @@ export class WebGPUAdapter implements RenderAdapter {
     const view = this.cpuUniformView
     if (off >= 0 && view) { r = view.getFloat32(off, true); gg = view.getFloat32(off + 4, true); b = view.getFloat32(off + 8, true) }
     g[48] = r; g[49] = gg; g[50] = b; g[51] = 1
-    g[52] = CAM_EYE[0]; g[53] = CAM_EYE[1]; g[54] = CAM_EYE[2]; g[55] = 1
+    const camPos = useViewportModeStore.getState().getCameraPosition()
+    g[52] = camPos[0]; g[53] = camPos[1]; g[54] = camPos[2]; g[55] = 1
     g[56] = 0.5; g[57] = 0.0; g[58] = 0; g[59] = 0
     this.device.queue.writeBuffer(this.gbufferUniformBuffer, 0, g)
   }
@@ -2129,6 +2219,14 @@ export class WebGPUAdapter implements RenderAdapter {
    */
   recompileShader(wgslSource: string) {
     if (!this.device || !this.initialized) return
+    if (!wgslSource || !wgslSource.trim()) {
+      this.currentShaderSource = ""
+      this.pipeline = null
+      this.bindGroup = null
+      useProjectStore.getState().setLastCompileError(null)
+      renderCoordinator.requestRender()
+      return
+    }
     const device = this.device
     const gen = ++this.renderCompileGen
     this.compileChecked<{ res: UniformResources; pipeline: GPURenderPipeline; bindGroup: GPUBindGroup }>(
@@ -3062,12 +3160,18 @@ export class WebGPUAdapter implements RenderAdapter {
       const res = this.buildUniformResources(wgsl)
       temps.push(res.buffer)
       const f = this.resolveFrameFields(res.layout)
-      if (f.mvp >= 0) {
+      if (f.mvp >= 0 || f.cameraPos >= 0 || f.viewMatrix >= 0 || f.projMatrix >= 0) {
+        const vp = useViewportModeStore.getState()
+        const eye = vp.getCameraPosition()
+        const tgt = vp.target
         const proj = setPerspectiveMatrixWebGPU(new Float32Array(16), Math.PI / 4, w / h, 0.1, 100)
-        const view = setLookAtMatrix(new Float32Array(16), CAM_EYE, CAM_TARGET, CAM_UP)
+        const view = setLookAtMatrix(new Float32Array(16), eye, tgt, CAM_UP)
         const rot = setRotationMatrix(new Float32Array(16), 0.5, 0.8)
         const mv = multiplyMatricesInto(new Float32Array(16), view, rot)
-        new Float32Array(res.cpu, f.mvp, 16).set(multiplyMatricesInto(new Float32Array(16), proj, mv))
+        if (f.mvp >= 0) new Float32Array(res.cpu, f.mvp, 16).set(multiplyMatricesInto(new Float32Array(16), proj, mv))
+        if (f.cameraPos >= 0) new Float32Array(res.cpu, f.cameraPos, 3).set(eye)
+        if (f.viewMatrix >= 0) new Float32Array(res.cpu, f.viewMatrix, 16).set(view)
+        if (f.projMatrix >= 0) new Float32Array(res.cpu, f.projMatrix, 16).set(proj)
       }
       // Caller-supplied values win over the store/cached seed; time comes from `time`/`u_time` (0 when absent).
       const supplied = req.uniforms ?? {}

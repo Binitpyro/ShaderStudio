@@ -1,0 +1,283 @@
+{
+  "name": "Interstellar Gargantua - Full Interactive Sequence",
+  "version": "1.0",
+  "backend": "webgpu",
+  "graphNodes": [
+    {
+      "id": "mesh-1",
+      "type": "mesh",
+      "position": { "x": 60, "y": 140 },
+      "data": { "type": "mesh", "geometry": "plane" }
+    },
+    {
+      "id": "audio-1",
+      "type": "audio",
+      "position": { "x": 60, "y": 300 },
+      "data": {
+        "type": "audio",
+        "sourceType": "builtin",
+        "volume": 0.85,
+        "smoothing": 0.75,
+        "gain": 1.4
+      }
+    },
+    {
+      "id": "time-1",
+      "type": "time",
+      "position": { "x": 60, "y": 460 },
+      "data": { "type": "time" }
+    },
+    {
+      "id": "uniform-mass",
+      "type": "uniform",
+      "position": { "x": 60, "y": 580 },
+      "data": {
+        "type": "uniform",
+        "uniformId": "u_bh_mass",
+        "name": "u_bh_mass",
+        "uniformType": "float",
+        "defaultValue": 0.52
+      }
+    },
+    {
+      "id": "uniform-lensing",
+      "type": "uniform",
+      "position": { "x": 60, "y": 720 },
+      "data": {
+        "type": "uniform",
+        "uniformId": "u_lensing_power",
+        "name": "u_lensing_power",
+        "uniformType": "float",
+        "defaultValue": 1.5
+      }
+    },
+    {
+      "id": "uniform-speed",
+      "type": "uniform",
+      "position": { "x": 60, "y": 860 },
+      "data": {
+        "type": "uniform",
+        "uniformId": "u_orbit_speed",
+        "name": "u_orbit_speed",
+        "uniformType": "float",
+        "defaultValue": 0.45
+      }
+    },
+    {
+      "id": "compute-particles",
+      "type": "compute",
+      "position": { "x": 340, "y": 60 },
+      "data": {
+        "type": "compute",
+        "preset": "galaxy",
+        "particleCount": 65536
+      }
+    },
+    {
+      "id": "material-1",
+      "type": "material",
+      "position": { "x": 380, "y": 320 },
+      "data": {
+        "type": "material",
+        "shaderPath": null
+      }
+    },
+    {
+      "id": "postprocess-bloom",
+      "type": "postprocess",
+      "position": { "x": 680, "y": 320 },
+      "data": {
+        "type": "postprocess",
+        "passType": "bloom",
+        "params": {
+          "u_bloomThreshold": 0.65,
+          "u_bloomIntensity": 0.85
+        }
+      }
+    },
+    {
+      "id": "postprocess-chroma",
+      "type": "postprocess",
+      "position": { "x": 960, "y": 320 },
+      "data": {
+        "type": "postprocess",
+        "passType": "chromatic_aberration",
+        "params": {
+          "u_chromaticAmount": 0.004
+        }
+      }
+    },
+    {
+      "id": "postprocess-vignette",
+      "type": "postprocess",
+      "position": { "x": 1240, "y": 320 },
+      "data": {
+        "type": "postprocess",
+        "passType": "vignette",
+        "params": {
+          "u_vignetteRadius": 0.8,
+          "u_vignetteSoftness": 0.45
+        }
+      }
+    },
+    {
+      "id": "output-1",
+      "type": "output",
+      "position": { "x": 1520, "y": 320 },
+      "data": { "type": "output" }
+    }
+  ],
+  "graphEdges": [
+    {
+      "id": "e-mesh-mat",
+      "source": "mesh-1",
+      "target": "material-1",
+      "sourceHandle": null,
+      "targetHandle": "mesh"
+    },
+    {
+      "id": "e-aud-mat",
+      "source": "audio-1",
+      "target": "material-1",
+      "sourceHandle": null,
+      "targetHandle": "audio"
+    },
+    {
+      "id": "e-mat-bloom",
+      "source": "material-1",
+      "target": "postprocess-bloom",
+      "sourceHandle": null,
+      "targetHandle": null
+    },
+    {
+      "id": "e-bloom-chroma",
+      "source": "postprocess-bloom",
+      "target": "postprocess-chroma",
+      "sourceHandle": null,
+      "targetHandle": null
+    },
+    {
+      "id": "e-chroma-vig",
+      "source": "postprocess-chroma",
+      "target": "postprocess-vignette",
+      "sourceHandle": null,
+      "targetHandle": null
+    },
+    {
+      "id": "e-vig-out",
+      "source": "postprocess-vignette",
+      "target": "output-1",
+      "sourceHandle": null,
+      "targetHandle": null
+    }
+  ],
+  "uniformValues": {
+    "u_bh_mass": { "type": "float", "value": 0.52 },
+    "u_lensing_power": { "type": "float", "value": 1.5 },
+    "u_orbit_speed": { "type": "float", "value": 0.45 },
+    "u_accretion_glow": { "type": "float", "value": 1.0 },
+    "u_color": { "type": "color", "value": [1.0, 1.0, 1.0, 1.0] }
+  },
+  "graphUniforms": [
+    {
+      "id": "u_bh_mass",
+      "name": "u_bh_mass",
+      "type": "float",
+      "defaultValue": 0.52,
+      "min": 0.2,
+      "max": 1.2,
+      "step": 0.01
+    },
+    {
+      "id": "u_lensing_power",
+      "name": "u_lensing_power",
+      "type": "float",
+      "defaultValue": 1.5,
+      "min": 0.5,
+      "max": 3.0,
+      "step": 0.05
+    },
+    {
+      "id": "u_orbit_speed",
+      "name": "u_orbit_speed",
+      "type": "float",
+      "defaultValue": 0.45,
+      "min": 0.05,
+      "max": 1.5,
+      "step": 0.01
+    },
+    {
+      "id": "u_accretion_glow",
+      "name": "u_accretion_glow",
+      "type": "float",
+      "defaultValue": 1.0,
+      "min": 0.2,
+      "max": 3.0,
+      "step": 0.05
+    }
+  ],
+  "audioSettings": {
+    "sourceType": "builtin",
+    "volume": 0.85,
+    "gain": 1.4,
+    "smoothing": 0.75
+  },
+  "audioBindings": {
+    "u_accretion_glow": {
+      "band": "bass",
+      "amount": 1.5
+    },
+    "u_lensing_power": {
+      "band": "beat",
+      "amount": 0.4
+    }
+  },
+  "variations": [
+    {
+      "id": "var-realistic",
+      "name": "Gargantua (Kip Thorne Physics)",
+      "uniformValues": {
+        "u_bh_mass": { "type": "float", "value": 0.52 },
+        "u_lensing_power": { "type": "float", "value": 1.5 },
+        "u_orbit_speed": { "type": "float", "value": 0.45 },
+        "u_accretion_glow": { "type": "float", "value": 1.0 },
+        "u_color": { "type": "color", "value": [1.0, 0.96, 0.92, 1.0] }
+      },
+      "createdAt": 1731960000000
+    },
+    {
+      "id": "var-supermassive-quasar",
+      "name": "Supermassive Quasar",
+      "uniformValues": {
+        "u_bh_mass": { "type": "float", "value": 0.78 },
+        "u_lensing_power": { "type": "float", "value": 2.2 },
+        "u_orbit_speed": { "type": "float", "value": 0.8 },
+        "u_accretion_glow": { "type": "float", "value": 2.2 },
+        "u_color": { "type": "color", "value": [0.65, 0.85, 1.2, 1.0] }
+      },
+      "createdAt": 1731960000000
+    },
+    {
+      "id": "var-infrared-redshift",
+      "name": "Deep Gravitational Redshift",
+      "uniformValues": {
+        "u_bh_mass": { "type": "float", "value": 0.62 },
+        "u_lensing_power": { "type": "float", "value": 1.8 },
+        "u_orbit_speed": { "type": "float", "value": 0.3 },
+        "u_accretion_glow": { "type": "float", "value": 1.4 },
+        "u_color": { "type": "color", "value": [1.2, 0.35, 0.1, 1.0] }
+      },
+      "createdAt": 1731960000000
+    }
+  ],
+  "environmentSettings": {
+    "preset": "night",
+    "exposure": 1.15,
+    "rotation": 0.0,
+    "backgroundBlur": 0.0,
+    "showSkybox": false
+  },
+  "shaderSources": {
+    "wgsl": "struct Uniforms {\n  u_time: f32,\n  u_audio_level: f32,\n  u_resolution: vec2f,\n  u_color: vec4f,\n  u_audio_bass: f32,\n  u_audio_mid: f32,\n  u_audio_treble: f32,\n  u_audio_beat: f32,\n};\n@group(0) @binding(0) var<uniform> u: Uniforms;\n\nstruct VertexOutput {\n  @builtin(position) position: vec4f,\n  @location(0) uv: vec2f,\n};\n\n@vertex\nfn vertex_main(@location(0) position: vec3f) -> VertexOutput {\n  var out: VertexOutput;\n  out.position = vec4f(position, 1.0);\n  out.uv = position.xy * 0.5 + 0.5;\n  return out;\n}\n\nfn hash2(p: vec2f) -> f32 {\n  return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453123);\n}\n\nfn hash33(p: vec3f) -> vec3f {\n  let n = sin(vec3f(dot(p, vec3f(127.1, 311.7, 74.7)),\n                    dot(p, vec3f(269.5, 183.3, 246.1)),\n                    dot(p, vec3f(113.5, 271.9, 124.6)))) * 43758.5453123;\n  return fract(n);\n}\n\nfn noise2d(p: vec2f) -> f32 {\n  let i = floor(p);\n  let f = fract(p);\n  let u_smooth = f * f * (3.0 - 2.0 * f);\n  return mix(mix(hash2(i), hash2(i + vec2f(1.0, 0.0)), u_smooth.x),\n             mix(hash2(i + vec2f(0.0, 1.0)), hash2(i + vec2f(1.0, 1.0)), u_smooth.x), u_smooth.y);\n}\n\nfn fbm2d(p: vec2f) -> f32 {\n  var value = 0.0;\n  var amp = 0.5;\n  var pos = p;\n  for (var i = 0; i < 4; i++) {\n    value += amp * noise2d(pos);\n    pos *= 2.03;\n    amp *= 0.5;\n  }\n  return value;\n}\n\nfn star_field(dir: vec3f, t: f32) -> vec3f {\n  let phi = atan2(dir.z, dir.x);\n  let theta = asin(clamp(dir.y, -1.0, 1.0));\n  let uv = vec2f(phi / 6.2831853 + 0.5, theta / 3.14159265 + 0.5);\n\n  var col = vec3f(0.0);\n  let scale = 95.0;\n  let grid = floor(uv * scale);\n  let f = fract(uv * scale) - 0.5;\n\n  for (var y = -1; y <= 1; y++) {\n    for (var x = -1; x <= 1; x++) {\n      let cell = grid + vec2f(f32(x), f32(y));\n      let h = hash33(vec3f(cell, 1.37));\n      let pos = (h.xy - 0.5) * 0.75;\n      let d = length(f - pos);\n      let brightness = pow(h.z, 12.0) * 1.8;\n      let star_color = mix(vec3f(0.75, 0.85, 1.0), vec3f(1.0, 0.92, 0.75), h.y);\n      let twinkle = 0.8 + 0.2 * sin(t * 3.0 + h.x * 25.0 + u.u_audio_treble * 4.0);\n      col += star_color * (brightness * 0.0035 / max(d * d, 0.00015)) * twinkle;\n    }\n  }\n\n  let neb1 = fbm2d(uv * 4.0 + vec2f(0.1, 0.4));\n  let neb_col = mix(vec3f(0.005, 0.01, 0.025), vec3f(0.03, 0.012, 0.04), neb1);\n  return col + neb_col;\n}\n\nfn hero_stars(dir: vec3f, t: f32) -> vec3f {\n  var col = vec3f(0.0);\n  let s1_dir = normalize(vec3f(0.72, 0.38, 0.58));\n  let cos1 = max(dot(dir, s1_dir), 0.0);\n  let ang1 = acos(clamp(cos1, -1.0, 1.0));\n  let core1 = 0.0008 / max(ang1 * ang1, 0.000003);\n  let flare1 = max(pow(cos1, 3000.0), 0.0) * 2.5;\n  col += (core1 + flare1) * vec3f(0.65, 0.85, 1.0) * (0.95 + 0.05 * sin(t * 4.0));\n\n  let s2_dir = normalize(vec3f(-0.68, -0.22, 0.70));\n  let cos2 = max(dot(dir, s2_dir), 0.0);\n  let ang2 = acos(clamp(cos2, -1.0, 1.0));\n  let core2 = 0.0007 / max(ang2 * ang2, 0.000003);\n  col += core2 * vec3f(1.0, 0.42, 0.12) * (0.9 + 0.1 * sin(t * 1.8 + 1.2));\n  return col;\n}\n\nfn get_companion_star(t: f32, rs: f32) -> vec4f {\n  let orb_speed = 0.45;\n  let angle = t * orb_speed;\n  let r_orbit = rs * (2.85 + 1.25 * cos(angle));\n  let pos = vec3f(\n    cos(angle) * r_orbit,\n    sin(angle * 2.0) * (rs * 0.28),\n    sin(angle) * r_orbit\n  );\n  return vec4f(pos, r_orbit);\n}\n\nfn sample_disk(pos: vec3f, dir: vec3f, t: f32, rs: f32) -> vec4f {\n  let r = length(pos.xz);\n  let r_isco = rs * 2.6;\n  let r_out = rs * 8.5;\n  if (r < r_isco || r > r_out) { return vec4f(0.0); }\n\n  let phi = atan2(pos.z, pos.x);\n  let v_orb = sqrt(clamp(0.5 * rs / r, 0.0, 0.45));\n  let v_tangent = vec3f(-sin(phi), 0.0, cos(phi));\n\n  let beta = dot(v_tangent, -dir) * v_orb;\n  let gamma = 1.0 / sqrt(max(1.0 - v_orb * v_orb, 0.01));\n  let doppler = 1.0 / (gamma * (1.0 - beta));\n  let doppler_boost = pow(clamp(doppler, 0.2, 4.0), 3.5);\n\n  let temp = pow(rs / r, 0.75) * pow(clamp(1.0 - sqrt(r_isco / r), 0.0, 1.0), 0.25);\n  var base_color = mix(vec3f(1.0, 0.35, 0.08), vec3f(0.85, 0.95, 1.0), clamp(temp * 2.8, 0.0, 1.0));\n  if (doppler > 1.2) {\n    base_color = mix(base_color, vec3f(0.7, 0.85, 1.2), (doppler - 1.2) * 0.4);\n  } else if (doppler < 0.8) {\n    base_color = mix(base_color, vec3f(0.8, 0.15, 0.02), (0.8 - doppler) * 0.8);\n  }\n\n  let rot_speed = t * (0.9 * sqrt(rs / (r * r * r)));\n  let spiral = sin(phi * 4.0 - r * 3.8 + rot_speed * 3.0);\n  let turb = fbm2d(pos.xz * 1.5 - vec2f(rot_speed, -rot_speed * 0.5));\n  let density = smoothstep(r_isco, r_isco + 0.35, r) * smoothstep(r_out, r_out - 1.0, r);\n\n  let audio_reactive = 1.0 + u.u_audio_bass * 1.6;\n  let emission = density * (0.6 + 0.25 * spiral + 0.25 * turb) * base_color * doppler_boost * 2.2 * audio_reactive;\n  let alpha = clamp(density * 0.45 * (0.8 + 0.2 * turb), 0.0, 0.95);\n  return vec4f(emission, alpha);\n}\n\nfn trace_ray(ro: vec3f, rd: vec3f, t: f32, rs: f32) -> vec3f {\n  var pos = ro;\n  var dir = rd;\n  var col = vec3f(0.0);\n  var transmittance = 1.0;\n\n  let star_info = get_companion_star(t, rs);\n  let star_pos = star_info.xyz;\n  let r_orbit = star_info.w;\n  let r_horizon = rs * 1.02;\n  let max_steps = 96;\n\n  for (var i = 0; i < max_steps; i++) {\n    let r = length(pos);\n    if (r <= r_horizon) { transmittance = 0.0; break; }\n    if (r > 7.5 && dot(pos, dir) > 0.0) {\n      let sky = star_field(dir, t) + hero_stars(dir, t);\n      col += transmittance * sky;\n      break;\n    }\n\n    let step_size = clamp(r * 0.075, 0.022, 0.22);\n    let next_pos = pos + dir * step_size;\n\n    if (pos.y * next_pos.y <= 0.0) {\n      let t_hit = -pos.y / max(abs(dir.y), 0.0001) * sign(-pos.y * dir.y);\n      let hit = pos + dir * clamp(t_hit, 0.0, step_size);\n      let disk_sample = sample_disk(hit, dir, t, rs);\n      if (disk_sample.w > 0.001) {\n        col += transmittance * disk_sample.rgb;\n        transmittance *= (1.0 - disk_sample.w);\n        if (transmittance < 0.01) { break; }\n      }\n    }\n\n    let d_star = length(pos - star_pos);\n    let tidal_stress = clamp((rs * 3.4 - r_orbit) / (rs * 1.8), 0.0, 1.0);\n    let redshift = clamp(rs / max(r_orbit - rs * 0.9, 0.05), 0.0, 1.8);\n    let star_col = mix(vec3f(1.0, 0.95, 0.85), vec3f(1.0, 0.25, 0.05), clamp(redshift * 0.7, 0.0, 1.0));\n    let star_radius = rs * 0.22 * (1.0 + tidal_stress * 1.8);\n    if (d_star < star_radius * 2.5) {\n      let core_int = exp(-d_star * d_star / (star_radius * star_radius * 0.3)) * 3.5;\n      let halo_int = exp(-d_star / (star_radius * 0.8)) * 0.7;\n      let star_glow = (core_int + halo_int) * star_col;\n      col += transmittance * star_glow * step_size * 2.5;\n    }\n\n    if (tidal_stress > 0.05) {\n      let bridge_r = length(pos.xz);\n      if (bridge_r > rs * 1.5 && bridge_r < r_orbit && abs(pos.y) < rs * 0.35) {\n        let phi_p = atan2(pos.z, pos.x);\n        let phi_s = atan2(star_pos.z, star_pos.x);\n        let d_phi = abs(fract((phi_p - phi_s) / 6.2831853 + 0.5) - 0.5) * 6.2831853;\n        let streamer = exp(-d_phi * 2.0) * exp(-abs(pos.y) / (rs * 0.12)) * tidal_stress;\n        col += transmittance * streamer * vec3f(1.0, 0.45, 0.12) * 0.18;\n      }\n    }\n\n    if (r > rs * 1.05 && r < rs * 1.65) {\n      let ring = exp(-abs(r - rs * 1.5) / (rs * 0.055));\n      col += transmittance * ring * vec3f(1.0, 0.8, 0.45) * (step_size * 0.35);\n    }\n\n    let r3 = r * r * r;\n    let perp = pos - dot(pos, dir) * dir;\n    let lensing_strength = 1.5 + u.u_audio_beat * 0.4;\n    let deflection = (lensing_strength * rs / r3) * step_size * perp;\n    dir = normalize(dir - deflection);\n    pos += dir * step_size;\n  }\n  return col;\n}\n\n@fragment\nfn fragment_main(in: VertexOutput) -> @location(0) vec4f {\n  let aspect = u.u_resolution.x / max(u.u_resolution.y, 1.0);\n  let uv = (in.uv * 2.0 - 1.0) * vec2f(aspect, 1.0);\n  let t = u.u_time;\n\n  let rs = 0.52;\n  let cam_pos = vec3f(0.0, 1.35, -4.8);\n  let look_at = vec3f(0.0, 0.0, 0.0);\n  let forward = normalize(look_at - cam_pos);\n  let right = normalize(cross(forward, vec3f(0.0, 1.0, 0.0)));\n  let up = cross(right, forward);\n  let rd = normalize(forward + right * uv.x + up * uv.y);\n\n  var col = trace_ray(cam_pos, rd, t, rs);\n\n  let disk_flare = exp(-abs(uv.y) * 45.0) * exp(-length(uv) * 1.2) * 0.08;\n  col += vec3f(disk_flare) * vec3f(0.8, 0.9, 1.0);\n  let vig = 1.0 - 0.28 * dot(uv, uv);\n  col *= vig;\n\n  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);\n  col = clamp(col, vec3f(0.0), vec3f(1.0));\n  col = pow(col, vec3f(1.0 / 2.2));\n  col *= u.u_color.rgb;\n  return vec4f(col, 1.0);\n}\n"
+  }
+}
