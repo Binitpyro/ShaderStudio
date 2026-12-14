@@ -77,9 +77,20 @@ describe("R1c: Math Expression Validator & Shader Codegen", () => {
     })
 
     it("validates valid numeric literals and decimals", () => {
-      const res = validateMathExpression(".5 + 0.25 * 100.0 - 42")
+      const res = validateMathExpression(".5 + 0.25 * 100.0 - 42 + 1e-5 + 2.5E+2")
       expect(res.isValid).toBe(true)
       expect(res.error).toBeNull()
+    })
+
+    it("rejects empty parentheses, stray commas, and adjacent tokens without operators", () => {
+      expect(validateMathExpression("sin()").isValid).toBe(false)
+      expect(validateMathExpression("()").isValid).toBe(false)
+      expect(validateMathExpression("uv.x, uv.y").isValid).toBe(false)
+      expect(validateMathExpression("vec2(, 1.0)").isValid).toBe(false)
+      expect(validateMathExpression("vec2(1.0, )").isValid).toBe(false)
+      expect(validateMathExpression("2.0 uv.x").isValid).toBe(false)
+      expect(validateMathExpression("uv.x sin(uv.y)").isValid).toBe(false)
+      expect(validateMathExpression("sin(uv.x) cos(uv.y)").isValid).toBe(false)
     })
 
     it("validates vec component swizzles", () => {
@@ -173,6 +184,21 @@ describe("R1c: Math Expression Validator & Shader Codegen", () => {
 
       const wgslVec4 = compileMathExpressionToWgsl("vec4(1.0, 0.5, 0.2, 1.0)", "my_rgba", "vec4")
       expect(wgslVec4).toBe("let my_rgba: vec4<f32> = vec4(1.0, 0.5, 0.2, 1.0);")
+    })
+
+    it("infers float for scalar reductions over vectors and swizzled vector calls", () => {
+      expect(validateMathExpression("length(uv.xy)").outputType).toBe("float")
+      expect(validateMathExpression("distance(uv.xy, vec2(0.5, 0.5))").outputType).toBe("float")
+      expect(validateMathExpression("sin(vec3(1.0, 2.0, 3.0)).x").outputType).toBe("float")
+      expect(validateMathExpression("vec3(uv.x, uv.y, 1.0).xy").outputType).toBe("vec2")
+    })
+
+    it("translates WGSL/GLSL built-ins consistently (f32/float, dpdx/dFdx, inverseSqrt/inversesqrt, atan2/atan)", () => {
+      const wgsl = compileMathExpressionToWgsl("dFdx(uv.x) + inversesqrt(float(4))", "res", "float")
+      expect(wgsl).toBe("let res: f32 = dpdx(uv.x) + inverseSqrt(f32(4));")
+
+      const glsl = compileMathExpressionToGlsl("dpdx(uv.x) + inverseSqrt(f32(4)) + atan2(uv.y, uv.x)", "res", "float")
+      expect(glsl).toBe("float res = dFdx(uv.x) + inversesqrt(float(4)) + atan(uv.y, uv.x);")
     })
 
     it("translates mod(a, b) and atan() functions appropriately in WGSL", () => {

@@ -24,10 +24,27 @@ export function PostProcessDrawer({
   const { resolvedTheme } = useTheme()
   const defaultTemplate = activeBackend === "webgpu" ? CUSTOM_WGSL_TEMPLATE : CUSTOM_GLSL_TEMPLATE
   const [code, setCode] = useState<string>(initialCode || defaultTemplate)
+  const open = Boolean(isOpen && nodeId)
 
   useEffect(() => {
     setCode(initialCode || (activeBackend === "webgpu" ? CUSTOM_WGSL_TEMPLATE : CUSTOM_GLSL_TEMPLATE))
   }, [nodeId, initialCode, activeBackend])
+
+  useEffect(() => {
+    if (!open) return
+    const prev = document.activeElement as HTMLElement | null
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    document.addEventListener("keydown", onKeyDown)
+    return () => {
+      document.removeEventListener("keydown", onKeyDown)
+      prev?.focus?.()
+    }
+  }, [open, onClose])
 
   if (!isOpen || !nodeId) return null
 
@@ -44,10 +61,14 @@ export function PostProcessDrawer({
     }
   }
 
-  const language = activeBackend === "webgpu" ? "rust" : "glsl"
+  const language = activeBackend === "webgpu" ? "wgsl" : "glsl"
 
   return (
-    <div className="absolute top-12 right-4 z-50 w-[480px] h-[400px] bg-card border border-border rounded-lg shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+    <div
+      role="dialog"
+      aria-label={`Post-Process Shader (${nodeId})`}
+      className="absolute top-12 right-4 z-50 w-[480px] h-[400px] bg-card border border-border rounded-lg shadow-2xl flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+    >
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-3 bg-muted/40">
         <div className="flex items-center gap-2">
           <span className="h-2 w-2 rounded-full bg-primary" />
@@ -58,7 +79,7 @@ export function PostProcessDrawer({
           <Button variant="ghost" size="sm" onClick={handleReset} className="h-6 text-[10px] px-2 text-muted-foreground hover:text-foreground">
             Reset Template
           </Button>
-          <Button variant="ghost" size="sm" onClick={onClose} className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground">
+          <Button variant="ghost" size="sm" aria-label="Close post-process shader editor" onClick={onClose} className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground">
             ✕
           </Button>
         </div>

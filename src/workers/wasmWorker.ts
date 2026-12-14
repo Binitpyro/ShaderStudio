@@ -10,7 +10,10 @@ import init, {
 let initPromise: Promise<unknown> | null = null
 
 function ensureInitialized(): Promise<unknown> {
-  return (initPromise ??= init())
+  return (initPromise ??= init().catch((err) => {
+    initPromise = null
+    throw err
+  }))
 }
 
 function post(message: unknown, transfer: Transferable[] = []): void {

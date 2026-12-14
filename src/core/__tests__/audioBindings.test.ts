@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach } from "vitest"
+import { describe, it, expect, beforeEach, vi } from "vitest"
 import { useProjectStore } from "@/stores/projectStore"
 import type { AudioBinding } from "@/stores/projectStore"
+import { AudioEngine } from "@/audio/audioEngine"
 
 describe("Live Audio-Reactive Parameter Modulation Suite", () => {
   beforeEach(() => {
@@ -91,5 +92,61 @@ describe("Live Audio-Reactive Parameter Modulation Suite", () => {
 
     const modulatedValue = baseValue + audioSignal * binding.amount
     expect(modulatedValue).toBe(2.0) // 0.5 + 0.75 * 2.0 = 2.0
+  })
+
+  it("keeps AudioEngine beatDecayRate frame-rate invariant across different deltaSeconds", () => {
+    const runWithDt = (steps: number, dt: number) => {
+      const engine = new AudioEngine() as any
+      engine.isPlaying = true
+      engine.analyser = {
+        getByteFrequencyData: (buf: Uint8Array) => {
+          buf.fill(0)
+        },
+        getByteTimeDomainData: (buf: Uint8Array) => {
+          buf.fill(128)
+        },
+      }
+      engine.freqData = new Uint8Array(512)
+      engine.timeData = new Uint8Array(512).fill(128)
+      engine.beatPulse = 1.0
+      let lastBeat = 1.0
+      for (let i = 0; i < steps; i++) {
+        lastBeat = engine.update(dt).uniforms.beat
+      }
+      return lastBeat
+    }
+
+    // Half second at 60fps (30 steps of 1/60) vs 30fps (15 steps of 1/30)
+    const decay60 = runWithDt(30, 1 / 60)
+    const decay30 = runWithDt(15, 1 / 30)
+    expect(decay60).toBeGreaterThan(0.01)
+    expect(decay60).toBeCloseTo(decay30, 4)
+  })
+
+  it("keeps isPlaying=false when startMicrophone rejects and aligns togglePlay asynchronously", async () => {
+    const engine = new AudioEngine()
+    const origMediaDevices = navigator.mediaDevices
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockRejectedValue(new Error("Permission denied")),
+      },
+    })
+    ;(engine as any).ctx = { state: "suspended", resume: vi.fn().mockResolvedValue(undefined) }
+
+    try {
+      const ok = await engine.startMicrophone()
+      expect(ok).toBe(false)
+      expect(engine.getIsPlaying()).toBe(false)
+
+      vi.spyOn(engine, "play").mockImplementation(async () => {
+        ;(engine as any).isPlaying = true
+      })
+      const toggled = await engine.togglePlay()
+      expect(toggled).toBe(true)
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: origMediaDevices })
+      vi.restoreAllMocks()
+    }
   })
 })

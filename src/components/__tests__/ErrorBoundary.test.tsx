@@ -1,7 +1,13 @@
-import { describe, it, expect, vi } from "vitest"
+// @vitest-environment happy-dom
+import { describe, it, expect, vi, afterEach } from "vitest"
 import * as React from "react"
+import fs from "node:fs"
+import path from "node:path"
 import { renderToStaticMarkup } from "react-dom/server"
+import { render, screen, fireEvent, cleanup } from "@testing-library/react"
 import { ErrorBoundary } from "@/components/common/ErrorBoundary"
+
+afterEach(() => cleanup())
 
 describe("ErrorBoundary Component", () => {
   it("initializes with hasError false and renders children normally", () => {
@@ -116,5 +122,40 @@ describe("ErrorBoundary Component", () => {
     expect(boundary.state.errorInfo).toBeNull()
     expect(boundary.state.showDetails).toBe(false)
     expect(onResetSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it("mounts in React, reveals details, and recovers cleanly via Try Again without private React internals", () => {
+    const src = fs.readFileSync(path.resolve(__dirname, "../common/ErrorBoundary.tsx"), "utf8")
+    expect(src).not.toContain("_reactInternals")
+    expect(src).not.toContain(".updater")
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    const onReset = vi.fn()
+    let shouldThrow = true
+    function Bomb() {
+      if (shouldThrow) throw new Error("Mounted bomb")
+      return React.createElement("div", { "data-testid": "recovered-child" }, "Healthy child")
+    }
+
+    render(
+      React.createElement(ErrorBoundary, {
+        fallbackTitle: "Mounted Boundary",
+        onReset,
+        children: React.createElement(Bomb),
+      }),
+    )
+
+    expect(screen.getByRole("alert")).toBeTruthy()
+    expect(screen.getByText("Mounted Boundary")).toBeTruthy()
+    expect(screen.getByText("Mounted bomb")).toBeTruthy()
+
+    fireEvent.click(screen.getByRole("button", { name: "Show Details" }))
+    expect(screen.getByRole("button", { name: "Hide Details" })).toBeTruthy()
+
+    shouldThrow = false
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }))
+    expect(onReset).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId("recovered-child").textContent).toBe("Healthy child")
+    errSpy.mockRestore()
   })
 })

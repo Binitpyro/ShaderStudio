@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest"
+import * as React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { Toolbar } from "../Toolbar"
 import { useProjectStore } from "@/stores/projectStore"
@@ -76,6 +77,7 @@ describe("Toolbar Component (Requirement R2)", () => {
   it("renders canvas resolution scaling selector with 0.5x, 1x, 2x, Native pills", () => {
     const html = renderToStaticMarkup(<Toolbar />)
     expect(html).toContain("data-testid=\"resolution-scale-selector\"")
+    expect(html).toContain("Auto")
     expect(html).toContain("0.5x")
     expect(html).toContain("1x")
     expect(html).toContain("2x")
@@ -139,5 +141,42 @@ describe("Toolbar Component (Requirement R2)", () => {
     useTransportStore.getState().resetTime()
     expect(useTransportStore.getState().playbackTime).toBe(0.0)
     expect(useTransportStore.getState().getFormattedTime()).toBe("00:00.00")
+  })
+
+  it("does not register a duplicate Space playback listener (handled centrally by WorkspaceLayout)", () => {
+    const internals = (React as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
+    const effects: Array<() => void | (() => void)> = []
+    function Interceptor() {
+      const original = internals.H
+      internals.H = { ...original, useEffect: (fn: () => void | (() => void)) => void effects.push(fn) }
+      try {
+        Toolbar({})
+      } finally {
+        internals.H = original
+      }
+      return null
+    }
+    renderToStaticMarkup(React.createElement(Interceptor))
+
+    class FakeWindow extends EventTarget {
+      tagName = "div"
+      closest() { return null }
+    }
+    const win = new FakeWindow()
+    vi.stubGlobal("window", win)
+    const cleanups: Array<() => void> = []
+    try {
+      for (const effect of effects) {
+        const cleanup = effect()
+        if (typeof cleanup === "function") cleanups.push(cleanup)
+      }
+      const ev = Object.assign(new Event("keydown", { cancelable: true }), { code: "Space" })
+      win.dispatchEvent(ev)
+      expect(ev.defaultPrevented).toBe(false)
+      expect(useTransportStore.getState().isPlaying).toBe(true)
+    } finally {
+      cleanups.forEach((c) => c())
+      vi.unstubAllGlobals()
+    }
   })
 })

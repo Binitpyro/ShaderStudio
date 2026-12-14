@@ -106,4 +106,36 @@ describe("graphCompiler", () => {
     expect(result.error).toBeNull()
     expect(result.queue).toHaveLength(2)
   })
+
+  it("catches compileShaderGraph errors (cycles) as CompileResult.error instead of throwing", () => {
+    const nodes: Node<GraphNodeData>[] = [
+      { id: "m1", position: { x: 0, y: 0 }, data: { type: "shader_math", operation: "add", value1: 0, value2: 0 } },
+      { id: "m2", position: { x: 120, y: 0 }, data: { type: "shader_math", operation: "multiply", value1: 0, value2: 0 } },
+      { id: "out", position: { x: 240, y: 0 }, data: { type: "output" } },
+    ]
+    const edges: Edge[] = [
+      { id: "e1", source: "m1", target: "m2", sourceHandle: "value", targetHandle: "value1" },
+      { id: "e2", source: "m2", target: "m1", sourceHandle: "value", targetHandle: "value2" },
+      { id: "e3", source: "m2", target: "out", sourceHandle: "value", targetHandle: "surface" },
+    ]
+    const result = compileGraph(nodes, edges)
+    expect(result.error).toMatch(/Cycle detected/)
+    expect(result.queue).toEqual([])
+  })
+
+  it("compiles a shader-node chain routed through an intermediate Material node without requiring a Mesh input", () => {
+    const nodes: Node<GraphNodeData>[] = [
+      { id: "c1", position: { x: 0, y: 0 }, data: { type: "shader_color", color: [0.2, 0.7, 0.9, 1] } },
+      { id: "mat", position: { x: 150, y: 0 }, data: { type: "material", shaderPath: "default.wgsl" } },
+      { id: "out", position: { x: 300, y: 0 }, data: { type: "output" } },
+    ]
+    const edges: Edge[] = [
+      { id: "e1", source: "c1", target: "mat", sourceHandle: "color", targetHandle: "surface" },
+      { id: "e2", source: "mat", target: "out", sourceHandle: "surface", targetHandle: "surface" },
+    ]
+    const result = compileGraph(nodes, edges)
+    expect(result.error).toBeNull()
+    expect(result.shaderSources).toBeDefined()
+    expect(result.queue.some((s) => s.type === "shader_pipeline")).toBe(true)
+  })
 })

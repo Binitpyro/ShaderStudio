@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { ShaderEditor, COMPILER_MARKER_OWNER, getErrorTargetTab, doesTabMatch } from "../ShaderEditor"
 import { useProjectStore } from "@/stores/projectStore"
 import { useLayoutStore } from "@/stores/layoutStore"
+import { useFileSystemStore } from "@/stores/fileSystemStore"
 
 // Mock Monaco Editor component
 let capturedOnMount: ((editor: any, monaco: any) => void) | null = null
@@ -133,7 +134,7 @@ describe("ShaderEditor Component (Requirement R4)", () => {
       })
 
       const compHtml = renderToStaticMarkup(<ShaderEditor />)
-      expect(compHtml).toContain("data-language=\"rust\"")
+      expect(compHtml).toContain("data-language=\"wgsl\"")
       expect(compHtml).toContain("@compute @workgroup_size(64)")
     })
   })
@@ -349,6 +350,184 @@ describe("ShaderEditor Component (Requirement R4)", () => {
 
       expect(mockEditor.setValue).toHaveBeenCalledWith("void main() {\n    float x = 1.0;\n}")
       expect(useProjectStore.getState().shaderSource).toBe("void main() {\n    float x = 1.0;\n}")
+    })
+
+    it("renders empty editor content when project is reset to blank (Open Empty)", () => {
+      useProjectStore.getState().resetProject()
+      const html = renderToStaticMarkup(<ShaderEditor />)
+      expect(html).toContain('<pre data-testid="editor-content"></pre>')
+    })
+
+    it("disables format button and blocks format action in read-only sync mode", async () => {
+      const React = await import("react")
+      const findNode = (node: any, pred: (n: any) => boolean): any => {
+        if (!node || typeof node !== "object") return null
+        if (Array.isArray(node)) {
+          for (const c of node) {
+            const found = findNode(c, pred)
+            if (found) return found
+          }
+          return null
+        }
+        if (node.props && pred(node)) return node
+        return node.props ? findNode(node.props.children, pred) : null
+      }
+
+      useProjectStore.setState({
+        activeBackend: "webgl2",
+        activeEditorTab: "fragment",
+        glslSource: "void main() {   \n}",
+        shaderSource: "void main() {   \n}",
+      })
+      useFileSystemStore.setState({ syncMode: "bridge" })
+      const html = renderToStaticMarkup(<ShaderEditor />)
+      expect(html).toMatch(/data-testid="format-code-btn"[^>]*disabled/)
+
+      let tree: any = null
+      function Probe() {
+        tree = (ShaderEditor as any)()
+        return null
+      }
+      renderToStaticMarkup(React.createElement(Probe))
+      const btn = findNode(tree, (n) => n?.props?.["data-testid"] === "format-code-btn")
+      expect(btn).not.toBeNull()
+      btn.props.onClick()
+      // Store source remains untouched because handleFormatCode guards on isReadOnly
+      expect(useProjectStore.getState().glslSource).toBe("void main() {   \n}")
+      useFileSystemStore.setState({ syncMode: "local" })
+    })
+  })
+
+  // --------------------------------------------------------------------------
+  // 6. Monaco Undo Bridge & lastErrorTabRef Stability (Phase 1B)
+  // --------------------------------------------------------------------------
+  describe("Monaco Undo Bridge & lastErrorTabRef Stability", () => {
+    it("registers applyShaderEdit on mount with pushUndoStop and executeEdits('ai-copilot')", async () => {
+      const { getMonacoEditorBridge, applyMonacoShaderEdit } = await import("@/core/ai/tools/monacoEditBridge")
+      useProjectStore.setState({
+        activeBackend: "webgl2",
+        activeEditorTab: "fragment",
+        glslSource: "void main() { fragColor = vec4(1.0); }",
+        shaderSource: "void main() { fragColor = vec4(1.0); }",
+      })
+
+      renderToStaticMarkup(<ShaderEditor />)
+      expect(capturedOnMount).not.toBeNull()
+
+      const model = {
+        uri: { toString: () => "inmemory://model/1" },
+        getLineCount: () => 1,
+        getLineMaxColumn: () => 38,
+        getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 38 }),
+      }
+      const mockEditor = {
+        addCommand: vi.fn(),
+        getModel: () => model,
+        getValue: () => "void main() { fragColor = vec4(1.0); }",
+        pushUndoStop: vi.fn(),
+        executeEdits: vi.fn(() => true),
+      }
+      const mockMonaco = {
+        KeyMod: { CtrlCmd: 2048 },
+        KeyCode: { Enter: 3 },
+        editor: { setModelMarkers: vi.fn() },
+      }
+
+      capturedOnMount!(mockEditor, mockMonaco)
+      expect(getMonacoEditorBridge()).not.toBeNull()
+
+      // Wrong stage returns false without touching Monaco
+      expect(applyMonacoShaderEdit("vertex", "// vertex")).toBe(false)
+      expect(mockEditor.executeEdits).not.toHaveBeenCalled()
+
+      // Matching stage pushes undo stops and uses ai-copilot source
+      const next = "void main() { fragColor = vec4(0.0, 1.0, 0.0, 1.0); }"
+      expect(applyMonacoShaderEdit("render", next)).toBe(true)
+      expect(mockEditor.pushUndoStop).toHaveBeenCalledTimes(2)
+      expect(mockEditor.executeEdits).toHaveBeenCalledWith("ai-copilot", [
+        {
+          range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 38 },
+          text: next,
+        },
+      ])
+    })
+
+    it("keeps unkeyworded error markers pinned to originating tab when switching tabs", async () => {
+      vi.stubGlobal("document", new EventTarget())
+      const React = await import("react")
+      const internals = (React as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
+      const refs: Array<{ current: unknown }> = []
+      const effects: Array<{ deps?: unknown[]; cleanup?: () => void }> = []
+      let tree: any = null
+
+      try {
+        const renderHarness = () => {
+          let ri = 0
+          let ei = 0
+          const queue: Array<{ i: number; fn: () => void | (() => void); deps?: unknown[] }> = []
+          function Interceptor() {
+            const original = internals.H
+            internals.H = {
+              ...original,
+              useRef: (init: unknown) => (refs[ri] ??= { current: init }, refs[ri++]),
+              useEffect: (fn: () => void | (() => void), deps?: unknown[]) => void queue.push({ i: ei++, fn, deps }),
+            }
+            try { tree = (ShaderEditor as any)() } finally { internals.H = original }
+            return null
+          }
+          renderToStaticMarkup(React.createElement(Interceptor))
+          for (const { i, fn, deps } of queue) {
+            const prev = effects[i]
+            const changed = !prev || !deps || !prev.deps || deps.some((d, k) => !Object.is(d, prev.deps![k]))
+            if (!changed) continue
+            prev?.cleanup?.()
+            const c = fn()
+            effects[i] = { deps, cleanup: typeof c === "function" ? c : undefined }
+          }
+        }
+
+        const walk = (pred: (el: any) => boolean, node: any): any => {
+          if (!node || typeof node !== "object") return null
+          if (Array.isArray(node)) { for (const c of node) { const r = walk(pred, c); if (r) return r } return null }
+          if (node.props && pred(node)) return node
+          return node.props ? walk(pred, node.props.children) : null
+        }
+
+        const model = { uri: { toString: () => "inmemory://model/tab" }, getLineCount: () => 20, getLineMaxColumn: () => 40 }
+        const markerCalls: any[][] = []
+        const mockEditor = { addCommand: vi.fn(), getModel: () => model, updateOptions: vi.fn() }
+        const mockMonaco = {
+          KeyMod: { CtrlCmd: 2048 },
+          KeyCode: { Enter: 3 },
+          MarkerSeverity: { Error: 8, Warning: 4 },
+          editor: {
+            setModelMarkers: vi.fn((_m: unknown, _owner: string, markers: any[]) => markerCalls.push(markers)),
+          },
+        }
+
+        // 1. Error occurs while on vertex tab (without "Vertex shader" keyword)
+        useProjectStore.setState({ activeBackend: "webgl2", activeEditorTab: "vertex", lastCompileError: null })
+        renderHarness()
+        const monacoEl = walk((el) => typeof el.props.onMount === "function", tree)
+        monacoEl.props.onMount(mockEditor, mockMonaco)
+
+        useProjectStore.getState().setLastCompileError(":5:2 error: bad vertex line")
+        renderHarness()
+        expect(markerCalls.at(-1)).toHaveLength(1)
+
+        // 2. Switch to fragment tab -> markers must clear (NOT rebind error to fragment!)
+        useProjectStore.setState({ activeEditorTab: "fragment" })
+        renderHarness()
+        expect(markerCalls.at(-1)).toEqual([])
+
+        // 3. Switch back to vertex tab -> markers reappear on vertex!
+        useProjectStore.setState({ activeEditorTab: "vertex" })
+        renderHarness()
+        expect(markerCalls.at(-1)).toHaveLength(1)
+      } finally {
+        effects.forEach((e) => e?.cleanup?.())
+        vi.unstubAllGlobals()
+      }
     })
   })
 })

@@ -1,5 +1,6 @@
 import { useFileSystemStore } from "@/stores/fileSystemStore"
-import { useProjectStore } from "@/stores/projectStore"
+import { applyShaderFileToStore, useProjectStore } from "@/stores/projectStore"
+import { isAiEditLocked } from "@/core/ai/tools/checkpointManager"
 
 export const FOLDER_POLL_MS = 1000
 const SNAPSHOT_DEBOUNCE = 5000
@@ -18,18 +19,33 @@ export function scheduleFolderSnapshot(path: string, content: string) {
 /** One poll pass. Reads the LIVE handle map every call, so reconnects and clears are always honoured. */
 export async function pollFolderOnce() {
   if (ticking) return
+  if (useFileSystemStore.getState().syncMode !== "folder") return
+  if (isAiEditLocked()) return
   ticking = true
   try {
-    for (const [path, entry] of useFileSystemStore.getState().fileHandles) {
+    const entries = Array.from(useFileSystemStore.getState().fileHandles.entries())
+    for (const [path, entry] of entries) {
+      if (useFileSystemStore.getState().syncMode !== "folder" || isAiEditLocked()) break
+      if (!entry?.handle || typeof entry.handle.getFile !== "function") continue
       try {
         const file = await entry.handle.getFile()
+        const fsAfterStat = useFileSystemStore.getState()
+        if (fsAfterStat.syncMode !== "folder" || !fsAfterStat.fileHandles.has(path) || isAiEditLocked()) continue
         if (file.lastModified <= entry.lastModified) continue
+
         const content = await file.text()
         const fs = useFileSystemStore.getState()
-        fs.setFileHandle(path, { ...entry, lastModified: file.lastModified })
+        if (fs.syncMode !== "folder" || !fs.fileHandles.has(path) || isAiEditLocked()) continue
+        const currentEntry = fs.fileHandles.get(path)
+        if (!currentEntry || currentEntry.handle !== entry.handle) continue
+
+        fs.setFileHandle(path, { ...currentEntry, lastModified: file.lastModified })
         if (path === fs.activeFilePath) {
           const p = useProjectStore.getState()
-          p.setShaderSource(content)
+          const applied = applyShaderFileToStore(path, content, { switchBackend: false, switchTab: false })
+          if (!applied) {
+            p.setShaderSource(content)
+          }
           p.triggerRecompile()
           scheduleFolderSnapshot(path, content)
         }

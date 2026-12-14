@@ -46,9 +46,30 @@ export interface SdfCompileOptions {
 /** Collected SDF parameter uniforms: stable name -> current value. */
 export type SdfUniformMap = Record<string, number>
 
+/** Stable uniform prefix per node ID, deduplicated across colliding sanitized IDs within a tree. */
+interface PrefixRegistry {
+  byNodeId: Map<string, string>
+  used: Set<string>
+}
+
+function resolveSdfPrefix(nodeId: string, registry?: PrefixRegistry): string {
+  const rawBase = `u_sdf_${nodeId.replace(/[^A-Za-z0-9]/g, "_")}`
+  if (!registry) return rawBase
+  const existing = registry.byNodeId.get(nodeId)
+  if (existing) return existing
+  let candidate = rawBase
+  let suffix = 2
+  while (registry.used.has(candidate)) {
+    candidate = `${rawBase}_${suffix++}`
+  }
+  registry.used.add(candidate)
+  registry.byNodeId.set(nodeId, candidate)
+  return candidate
+}
+
 /** Stable uniform name per node + param component (value-independent, so slider drags never change the source). */
 export function sdfUniformName(nodeId: string, key: string): string {
-  return `u_sdf_${nodeId.replace(/[^A-Za-z0-9]/g, "_")}_${key}`
+  return `${resolveSdfPrefix(nodeId)}_${key}`
 }
 
 type Lang = "glsl" | "wgsl"
@@ -59,10 +80,17 @@ const VEC2 = { glsl: "vec2", wgsl: "vec2f" } as const
  * Generate recursive distance expression for an SDF tree node. Parameters are emitted as uniform
  * references (registered into `uni`) instead of baked literals, so only graph structure affects the source.
  */
-function buildDistanceExpr(lang: Lang, node: SdfTreeNode, uni: SdfUniformMap, pVar: string = "p"): string {
+function buildDistanceExpr(
+  lang: Lang,
+  node: SdfTreeNode,
+  uni: SdfUniformMap,
+  pVar: string = "p",
+  prefixes: PrefixRegistry = { byNodeId: new Map(), used: new Set() }
+): string {
   const ref = (name: string) => (lang === "wgsl" ? `uniforms.${name}` : name)
+  const prefix = resolveSdfPrefix(node.id, prefixes)
   const scalar = (key: string, value: number): string => {
-    const name = sdfUniformName(node.id, key)
+    const name = `${prefix}_${key}`
     uni[name] = value
     return ref(name)
   }
@@ -99,16 +127,16 @@ function buildDistanceExpr(lang: Lang, node: SdfTreeNode, uni: SdfUniformMap, pV
 
   if (node.type === "repetition") {
     const repVar = `opRepetition(${pVar}, ${vec3("spacing", node.params.repetitionSpacing ?? [3.0, 3.0, 3.0])})`
-    return childA ? buildDistanceExpr(lang, childA, uni, repVar) : `sdSphere(${repVar}, 0.5)`
+    return childA ? buildDistanceExpr(lang, childA, uni, repVar, prefixes) : `sdSphere(${repVar}, 0.5)`
   }
 
   if (node.type === "twist") {
     const twistVar = `opTwist(${pVar}, ${scalar("twistRate", node.params.twistRate ?? 1.0)})`
-    return childA ? buildDistanceExpr(lang, childA, uni, twistVar) : `sdSphere(${twistVar}, 0.5)`
+    return childA ? buildDistanceExpr(lang, childA, uni, twistVar, prefixes) : `sdSphere(${twistVar}, 0.5)`
   }
 
-  const exprA = childA ? buildDistanceExpr(lang, childA, uni, pVar) : "100.0"
-  const exprB = childB ? buildDistanceExpr(lang, childB, uni, pVar) : "100.0"
+  const exprA = childA ? buildDistanceExpr(lang, childA, uni, pVar, prefixes) : "100.0"
+  const exprB = childB ? buildDistanceExpr(lang, childB, uni, pVar, prefixes) : "100.0"
 
   switch (node.type) {
     case "smooth_union":
@@ -157,6 +185,9 @@ export function compileSdfToGlsl(root: SdfTreeNode, options: SdfCompileOptions =
   const maxSteps = options.maxSteps ?? 128
   const maxDist = (options.maxDistance ?? 40.0).toFixed(1)
   const hitEps = (options.hitEpsilon ?? 0.001).toFixed(4)
+  const enableSoftShadows = options.enableSoftShadows ?? true
+  const enableAmbientOcclusion = options.enableAmbientOcclusion ?? true
+  const enableEnvReflection = options.enableEnvReflection ?? true
   const color = options.baseColor ?? [0.35, 0.65, 1.0]
   const sdfUni: SdfUniformMap = {}
   const mapExpr = buildDistanceExpr("glsl", root, sdfUni, "p")
@@ -220,8 +251,8 @@ float calcAO(vec3 pos, vec3 nor) {
 }
 
 void main() {
-  // aspect-correct: pixel offset divided by the shorter side keeps spheres round at any aspect (min(resolution.x, resolution.y), not resolution.x / resolution.y)
-  vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution.xy) / max(min(u_resolution.x, u_resolution.y), 1.0);
+  // aspect-correct [-1, 1] on the shorter side so GLSL and WGSL match identically at any aspect
+  vec2 uv = ((gl_FragCoord.xy - 0.5 * u_resolution.xy) * 2.0) / max(min(u_resolution.x, u_resolution.y), 1.0);
 
   // Orbit camera around scene
   float camDist = 3.8;
@@ -259,13 +290,13 @@ void main() {
     float diff = max(dot(nor, lightDir), 0.0);
     float spec = pow(max(dot(ref, lightDir), 0.0), 32.0);
     float fre = clamp(1.0 + dot(rd, nor), 0.0, 1.0);
-    float shadow = calcSoftShadow(pos + nor * 0.01, lightDir, 0.02, 10.0, 16.0);
-    float ao = calcAO(pos, nor);
+    float shadow = ${enableSoftShadows ? "calcSoftShadow(pos + nor * 0.01, lightDir, 0.02, 10.0, 16.0)" : "1.0"};
+    float ao = ${enableAmbientOcclusion ? "calcAO(pos, nor)" : "1.0"};
 
     vec3 baseCol = (length(u_color) > 0.01) ? u_color : vec3(${color[0].toFixed(3)}, ${color[1].toFixed(3)}, ${color[2].toFixed(3)});
     vec3 ambient = vec3(0.08, 0.10, 0.14) * ao;
     vec3 diffuse = baseCol * diff * shadow;
-    vec3 specular = vec3(1.0, 0.95, 0.9) * spec * shadow;
+    vec3 specular = ${enableEnvReflection ? "vec3(1.0, 0.95, 0.9) * spec * shadow" : "vec3(0.0)"};
     vec3 rim = vec3(0.4, 0.7, 1.0) * pow(fre, 3.0) * ao;
 
     col = ambient + diffuse + specular + rim;
@@ -285,6 +316,9 @@ export function compileSdfToWgsl(root: SdfTreeNode, options: SdfCompileOptions =
   const maxSteps = options.maxSteps ?? 128
   const maxDist = (options.maxDistance ?? 40.0).toFixed(1)
   const hitEps = (options.hitEpsilon ?? 0.001).toFixed(4)
+  const enableSoftShadows = options.enableSoftShadows ?? true
+  const enableAmbientOcclusion = options.enableAmbientOcclusion ?? true
+  const enableEnvReflection = options.enableEnvReflection ?? true
   const color = options.baseColor ?? [0.35, 0.65, 1.0]
   const sdfUni: SdfUniformMap = {}
   const mapExpr = buildDistanceExpr("wgsl", root, sdfUni, "p")
@@ -368,9 +402,10 @@ fn calcAO(pos: vec3f, nor: vec3f) -> f32 {
 
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4f {
-  // aspect-correct: y spans [-1,1], x scales by resolution.x / resolution.y (guard unset 0 resolution)
-  let aspect = uniforms.resolution.x / max(uniforms.resolution.y, 1.0);
-  let uv = (input.uv - 0.5) * 2.0 * vec2f(max(aspect, 0.0001), 1.0);
+  // aspect-correct [-1, 1] on the shorter side matching GLSL
+  let res = max(uniforms.resolution, vec2f(1.0, 1.0));
+  let minDim = max(min(res.x, res.y), 1.0);
+  let uv = ((input.uv - 0.5) * 2.0 * res) / minDim;
 
   // Orbit camera around target
   let camDist = 3.8;
@@ -405,13 +440,13 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4f {
     let diff = max(dot(nor, lightDir), 0.0);
     let spec = pow(max(dot(refl, lightDir), 0.0), 32.0);
     let fre = clamp(1.0 + dot(rd, nor), 0.0, 1.0);
-    let shadow = calcSoftShadow(pos + nor * 0.01, lightDir, 0.02, 10.0, 16.0);
-    let ao = calcAO(pos, nor);
+    let shadow = ${enableSoftShadows ? "calcSoftShadow(pos + nor * 0.01, lightDir, 0.02, 10.0, 16.0)" : "1.0"};
+    let ao = ${enableAmbientOcclusion ? "calcAO(pos, nor)" : "1.0"};
 
     let baseCol = select(vec3f(${color[0].toFixed(3)}, ${color[1].toFixed(3)}, ${color[2].toFixed(3)}), uniforms.color, length(uniforms.color) > 0.01);
     let ambient = vec3f(0.08, 0.10, 0.14) * ao;
     let diffuse = baseCol * diff * shadow;
-    let specular = vec3f(1.0, 0.95, 0.9) * spec * shadow;
+    let specular = ${enableEnvReflection ? "vec3f(1.0, 0.95, 0.9) * spec * shadow" : "vec3f(0.0)"};
     let rim = vec3f(0.4, 0.7, 1.0) * pow(fre, 3.0) * ao;
 
     col = ambient + diffuse + specular + rim;

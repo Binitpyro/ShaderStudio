@@ -76,4 +76,66 @@ describe("Video Loop Recorder Service", () => {
     expect(result.sizeBytes).toBeGreaterThan(0)
     expect(mockCanvas.captureStream).toHaveBeenCalledWith(60)
   })
+
+  it("supports deterministic frame-stepped capture with seek() and requestFrame(), and revokes object URL", async () => {
+    const mockTrack = { stop: vi.fn(), requestFrame: vi.fn() }
+    const mockStream = {
+      getTracks: () => [mockTrack],
+      getVideoTracks: () => [mockTrack],
+    }
+    const mockCanvas = {
+      captureStream: vi.fn(() => mockStream),
+    } as unknown as HTMLCanvasElement
+
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    const createSpy = vi.fn(() => "blob:mock-video-loop")
+    const revokeSpy = vi.fn()
+    ;(URL as any).createObjectURL = createSpy
+    ;(URL as any).revokeObjectURL = revokeSpy
+
+    class MockMediaRecorder {
+      state = "inactive"
+      ondataavailable: any = null
+      onstop: any = null
+      onerror: any = null
+      start = vi.fn(() => {
+        this.state = "recording"
+        if (this.ondataavailable) {
+          this.ondataavailable({ data: new Blob(["det-frame"]) })
+        }
+      })
+      stop = vi.fn(() => {
+        this.state = "inactive"
+        if (this.onstop) this.onstop()
+      })
+    }
+
+    ;(globalThis as any).MediaRecorder = MockMediaRecorder as any
+    ;(globalThis as any).MediaRecorder.isTypeSupported = vi.fn(() => true)
+
+    try {
+      const seekTimes: number[] = []
+      const res = await videoLoopRecorder.startRecording({
+        canvas: mockCanvas,
+        durationSeconds: 0.1,
+        fps: 20,
+        deterministic: true,
+        seek: (t) => {
+          seekTimes.push(Number(t.toFixed(4)))
+        },
+      })
+
+      expect(mockCanvas.captureStream).toHaveBeenCalledWith(0)
+      expect(seekTimes).toEqual([0, 0.05])
+      expect(mockTrack.requestFrame).toHaveBeenCalledTimes(2)
+      expect(res.url).toBe("blob:mock-video-loop")
+
+      videoLoopRecorder.revokeLastUrl()
+      expect(revokeSpy).toHaveBeenCalledWith("blob:mock-video-loop")
+    } finally {
+      ;(URL as any).createObjectURL = origCreateObjectURL
+      ;(URL as any).revokeObjectURL = origRevokeObjectURL
+    }
+  })
 })

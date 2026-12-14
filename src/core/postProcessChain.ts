@@ -29,7 +29,7 @@ export function buildPostProcessChain(steps: RenderStep[]): PostProcessPass[] {
   const passes: PostProcessPass[] = []
   for (const step of steps) {
     if (step.type === "postprocess") {
-      const passType: PostProcessPassType = (step.pass === "passthrough" || !step.pass) ? "vignette" : step.pass
+      const passType: PostProcessPassType = !step.pass ? "vignette" : step.pass
       const defaultUniforms = getDefaultPostProcessUniforms(passType)
       passes.push({
         nodeId: step.id || passType,

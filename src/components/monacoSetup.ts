@@ -1,10 +1,361 @@
-// Bundled Monaco (no CDN): loaded only when the editor is first shown. Core editor features + the wgsl
-// grammar; GLSL has no built-in grammar so it stays plaintext. Only the base editor worker is needed.
-import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js"
-import "monaco-editor/esm/vs/editor/edcore.main.js"
-import "monaco-editor/esm/vs/basic-languages/wgsl/wgsl.contribution.js"
-import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker.js?worker"
+// Bundled Monaco (no CDN): loaded only when the editor is first shown. Core editor API + essential
+// editing features + WGSL grammar + lightweight custom GLSL ES 3.00 Monarch tokenizer.
+// Only the base EditorWorker is registered, eliminating unused ts/css/html/json workers.
+// Monaco 0.57's package.json "exports" map `./*.js` → `./esm/vs/*.js`, so the subpath imports must
+// omit the `esm/vs/` prefix to avoid doubling.
+import * as monaco from "monaco-editor/editor/editor.api.js"
+import "monaco-editor/features/codeEditor/register.js"
+import "monaco-editor/features/codicon/register.js"
+import "monaco-editor/features/bracketMatching/register.js"
+import "monaco-editor/features/clipboard/register.js"
+import "monaco-editor/features/comment/register.js"
+import "monaco-editor/features/contextmenu/register.js"
+import "monaco-editor/features/cursorUndo/register.js"
+import "monaco-editor/features/find/register.js"
+import "monaco-editor/features/folding/register.js"
+import "monaco-editor/features/fontZoom/register.js"
+import "monaco-editor/features/format/register.js"
+import "monaco-editor/features/gotoError/register.js"
+import "monaco-editor/features/gotoLine/register.js"
+import "monaco-editor/features/hover/register.js"
+import "monaco-editor/features/indentation/register.js"
+import "monaco-editor/features/lineSelection/register.js"
+import "monaco-editor/features/linesOperations/register.js"
+import "monaco-editor/features/multicursor/register.js"
+import "monaco-editor/features/smartSelect/register.js"
+import "monaco-editor/features/wordHighlighter/register.js"
+import "monaco-editor/features/wordOperations/register.js"
+import "monaco-editor/languages/definitions/wgsl/register.js"
+import EditorWorker from "monaco-editor/editor/editor.worker.js?worker"
 import { loader } from "@monaco-editor/react"
+
+const glslLanguageConfig: monaco.languages.LanguageConfiguration = {
+  comments: {
+    lineComment: "//",
+    blockComment: ["/*", "*/"],
+  },
+  brackets: [
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"],
+  ],
+  autoClosingPairs: [
+    { open: "{", close: "}" },
+    { open: "[", close: "]" },
+    { open: "(", close: ")" },
+  ],
+  surroundingPairs: [
+    { open: "{", close: "}" },
+    { open: "[", close: "]" },
+    { open: "(", close: ")" },
+  ],
+}
+
+const glslMonarchLanguage: monaco.languages.IMonarchLanguage = {
+  defaultToken: "",
+  tokenPostfix: ".glsl",
+  brackets: [
+    { token: "delimiter.curly", open: "{", close: "}" },
+    { token: "delimiter.parenthesis", open: "(", close: ")" },
+    { token: "delimiter.square", open: "[", close: "]" },
+  ],
+  keywords: [
+    "attribute",
+    "break",
+    "buffer",
+    "case",
+    "centroid",
+    "coherent",
+    "const",
+    "continue",
+    "default",
+    "discard",
+    "do",
+    "else",
+    "false",
+    "flat",
+    "for",
+    "highp",
+    "if",
+    "in",
+    "inout",
+    "invariant",
+    "layout",
+    "lowp",
+    "mediump",
+    "noperspective",
+    "out",
+    "precision",
+    "readonly",
+    "restrict",
+    "return",
+    "shared",
+    "smooth",
+    "struct",
+    "switch",
+    "true",
+    "uniform",
+    "varying",
+    "void",
+    "volatile",
+    "while",
+    "writeonly",
+  ],
+  typeKeywords: [
+    "bool",
+    "int",
+    "uint",
+    "float",
+    "double",
+    "vec2",
+    "vec3",
+    "vec4",
+    "ivec2",
+    "ivec3",
+    "ivec4",
+    "uvec2",
+    "uvec3",
+    "uvec4",
+    "bvec2",
+    "bvec3",
+    "bvec4",
+    "dvec2",
+    "dvec3",
+    "dvec4",
+    "mat2",
+    "mat3",
+    "mat4",
+    "mat2x2",
+    "mat2x3",
+    "mat2x4",
+    "mat3x2",
+    "mat3x3",
+    "mat3x4",
+    "mat4x2",
+    "mat4x3",
+    "mat4x4",
+    "sampler2D",
+    "sampler3D",
+    "samplerCube",
+    "sampler2DShadow",
+    "samplerCubeShadow",
+    "sampler2DArray",
+    "sampler2DArrayShadow",
+    "isampler2D",
+    "isampler3D",
+    "isamplerCube",
+    "isampler2DArray",
+    "usampler2D",
+    "usampler3D",
+    "usamplerCube",
+    "usampler2DArray",
+    "samplerCubeArray",
+    "samplerExternalOES",
+  ],
+  builtins: [
+    "gl_Position",
+    "gl_PointSize",
+    "gl_FragCoord",
+    "gl_FrontFacing",
+    "gl_PointCoord",
+    "gl_FragColor",
+    "gl_FragData",
+    "gl_FragDepth",
+    "gl_VertexID",
+    "gl_InstanceID",
+    "radians",
+    "degrees",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "pow",
+    "exp",
+    "log",
+    "exp2",
+    "log2",
+    "sqrt",
+    "inversesqrt",
+    "abs",
+    "sign",
+    "floor",
+    "trunc",
+    "round",
+    "roundEven",
+    "ceil",
+    "fract",
+    "mod",
+    "modf",
+    "min",
+    "max",
+    "clamp",
+    "mix",
+    "step",
+    "smoothstep",
+    "isnan",
+    "isinf",
+    "floatBitsToInt",
+    "floatBitsToUint",
+    "intBitsToFloat",
+    "uintBitsToFloat",
+    "packSnorm2x16",
+    "unpackSnorm2x16",
+    "packUnorm2x16",
+    "unpackUnorm2x16",
+    "packHalf2x16",
+    "unpackHalf2x16",
+    "length",
+    "distance",
+    "dot",
+    "cross",
+    "normalize",
+    "faceforward",
+    "reflect",
+    "refract",
+    "matrixCompMult",
+    "outerProduct",
+    "transpose",
+    "determinant",
+    "inverse",
+    "lessThan",
+    "lessThanEqual",
+    "greaterThan",
+    "greaterThanEqual",
+    "equal",
+    "notEqual",
+    "any",
+    "all",
+    "not",
+    "texture",
+    "texture2D",
+    "textureCube",
+    "textureProj",
+    "textureLod",
+    "textureOffset",
+    "texelFetch",
+    "texelFetchOffset",
+    "textureProjOffset",
+    "textureLodOffset",
+    "textureProjLod",
+    "textureProjLodOffset",
+    "textureGrad",
+    "textureGradOffset",
+    "textureProjGrad",
+    "textureProjGradOffset",
+    "textureSize",
+    "dFdx",
+    "dFdy",
+    "fwidth",
+  ],
+  operators: [
+    "=",
+    ">",
+    "<",
+    "!",
+    "~",
+    "?",
+    ":",
+    "==",
+    "<=",
+    ">=",
+    "!=",
+    "&&",
+    "||",
+    "^^",
+    "++",
+    "--",
+    "+",
+    "-",
+    "*",
+    "/",
+    "&",
+    "|",
+    "^",
+    "%",
+    "<<",
+    ">>",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "&=",
+    "|=",
+    "^=",
+    "%=",
+    "<<=",
+    ">>=",
+  ],
+  symbols: /[=><!~?:&|+\-*/^%]+/,
+  tokenizer: {
+    root: [
+      [/^\s*#\s*(?:version|define|undef|if|ifdef|ifndef|else|elif|endif|error|pragma|extension|line)\b/, "keyword.directive"],
+      [/^\s*#\s*\w+/, "keyword.directive"],
+      { include: "@whitespace" },
+      [
+        /[a-zA-Z_]\w*/,
+        {
+          cases: {
+            "@typeKeywords": "type",
+            "@keywords": "keyword",
+            "@builtins": "variable.predefined",
+            "@default": "identifier",
+          },
+        },
+      ],
+      [/[{}()[\]]/, "@brackets"],
+      [
+        /@symbols/,
+        {
+          cases: {
+            "@operators": "operator",
+            "@default": "delimiter",
+          },
+        },
+      ],
+      [/\d+[eE][+-]?\d+[fF]?/, "number.float"],
+      [/\d*\.\d+([eE][+-]?\d+)?[fF]?/, "number.float"],
+      [/\d+\.\d*([eE][+-]?\d+)?[fF]?/, "number.float"],
+      [/0[xX][0-9a-fA-F]+[uU]?/, "number.hex"],
+      [/\d+[uU]?/, "number"],
+      [/[;,.]/, "delimiter"],
+      [/"([^"\\]|\\.)*$/, "string.invalid"],
+      [/"/, "string", "@string"],
+    ],
+    whitespace: [
+      [/[ \t\r\n]+/, "white"],
+      [/\/\*/, "comment", "@comment"],
+      [/\/\/.*$/, "comment"],
+    ],
+    comment: [
+      [/[^/*]+/, "comment"],
+      [/\*\//, "comment", "@pop"],
+      [/[/*]/, "comment"],
+    ],
+    string: [
+      [/[^\\"]+/, "string"],
+      [/\\./, "string.escape"],
+      [/"/, "string", "@pop"],
+    ],
+  },
+}
+
+if (!monaco.languages.getLanguages().some((lang) => lang.id === "glsl")) {
+  monaco.languages.register({
+    id: "glsl",
+    extensions: [".glsl", ".vert", ".frag", ".vs", ".fs"],
+    aliases: ["GLSL", "glsl", "OpenGL Shading Language"],
+  })
+}
+monaco.languages.setLanguageConfiguration("glsl", glslLanguageConfig)
+monaco.languages.setMonarchTokensProvider("glsl", glslMonarchLanguage)
 
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() }
 loader.config({ monaco: monaco as unknown as typeof import("monaco-editor") })

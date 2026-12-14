@@ -18,7 +18,7 @@ import {
   type GlslSplit,
   type IdentRule,
 } from "./r3fExporter"
-import { createGltfBundle } from "./gltfExporter"
+import { createGltfBundle, type GltfBakedMapInput } from "./gltfExporter"
 
 // NOTE: scripts/mcp-server.js loads this file through Node's type stripping: keep it free of enums, namespaces and
 // parameter properties, and keep wasm out of the static import graph (wasmEngine is imported lazily below).
@@ -79,8 +79,8 @@ function resolveUniforms(options: EngineExportOptions): ParsedUniform[] {
   }
   const synthetic: ParsedUniform[] = []
   for (const [name, val] of Object.entries(options.uniformValues || {})) {
-    let type: any = "f32"
-    let kind: any = "scalar"
+    let type: ParsedUniform["type"] = "f32"
+    let kind: ParsedUniform["kind"] = "scalar"
     if (val.type === "color") {
       type = "vec4f"
       kind = "color"
@@ -93,6 +93,24 @@ function resolveUniforms(options: EngineExportOptions): ParsedUniform[] {
     } else if (val.type === "vec2") {
       type = "vec2f"
       kind = "vector"
+    } else if (val.type === "bool") {
+      type = "bool"
+      kind = "scalar"
+    } else if (val.type === "int") {
+      type = "i32"
+      kind = "scalar"
+    } else if (val.type === "mat2") {
+      type = "mat2x2f"
+      kind = "matrix"
+    } else if (val.type === "mat3") {
+      type = "mat3x3f"
+      kind = "matrix"
+    } else if (val.type === "mat4") {
+      type = "mat4x4f"
+      kind = "matrix"
+    } else if (val.type === "texture") {
+      type = "texture"
+      kind = "texture"
     }
     synthetic.push({ name, type, kind })
   }
@@ -117,18 +135,26 @@ function localVariables(code: string, names: string[]): Set<string> {
 
 const fmtFloat = (n: number) => (Number.isInteger(n) ? n.toFixed(1) : String(n))
 
-/** Uniforms to expose: the parsed ones plus any the shader declares that the caller didn't list (matrices/arrays skipped). */
+/** Uniforms to expose: the parsed ones plus any the shader declares that the caller didn't list (preserving arrays & matrices). */
 function mergeUniforms(options: EngineExportOptions, sp: GlslSplit): ParsedUniform[] {
   const base = resolveUniforms(options)
   const known = new Set(base.map((u) => u.name))
   const extra: ParsedUniform[] = []
   for (const d of sp.uniforms) {
-    if (known.has(d.name) || ENGINE_BUILTINS.has(d.name) || d.array || /^mat/.test(d.type)) continue
+    if (known.has(d.name) || ENGINE_BUILTINS.has(d.name)) continue
     const color = /colou?r|tint|albedo/i.test(d.name)
-    let u: ParsedUniform = { name: d.name, type: "f32", kind: "scalar" }
+    const arrayLenMatch = d.array?.match(/\[(\d+)\]/)
+    const arrayLength = arrayLenMatch ? parseInt(arrayLenMatch[1], 10) : undefined
+    let u: ParsedUniform = { name: d.name, type: "f32", kind: "scalar", ...(arrayLength ? { arrayLength } : {}) }
     if (d.type === "vec4") u = { ...u, type: "vec4f", kind: color ? "color" : "vector" }
     else if (d.type === "vec3") u = { ...u, type: "vec3f", kind: color ? "color" : "vector" }
     else if (d.type === "vec2") u = { ...u, type: "vec2f", kind: "vector" }
+    else if (d.type === "int") u = { ...u, type: "i32", kind: "scalar" }
+    else if (d.type === "uint") u = { ...u, type: "u32", kind: "scalar" }
+    else if (d.type === "bool") u = { ...u, type: "bool", kind: "scalar" }
+    else if (d.type === "mat2" || d.type === "mat2x2") u = { ...u, type: "mat2x2f", kind: "matrix" }
+    else if (d.type === "mat3" || d.type === "mat3x3") u = { ...u, type: "mat3x3f", kind: "matrix" }
+    else if (d.type === "mat4" || d.type === "mat4x4") u = { ...u, type: "mat4x4f", kind: "matrix" }
     else if (/^sampler/.test(d.type)) u = { ...u, type: "texture", kind: "texture" }
     extra.push(u)
   }
@@ -580,7 +606,10 @@ export function fixHlslSemantics(prelude: string, body: string): { prelude: stri
 export function transpileToUnityHLSL(options: EngineExportOptions): string {
   const shaderName = options.shaderName || "ShaderStudio/CustomEffect"
   const sp = splitGlsl(options.shaderSource)
-  const uniforms = mergeUniforms(options, sp).filter((u) => !ENGINE_BUILTINS.has(u.name))
+  // Unity ShaderLab Properties/CBUFFER has no direct array/matrix property syntax; omit auto-discovered arrays/matrices.
+  const uniforms = mergeUniforms(options, sp).filter(
+    (u) => !ENGINE_BUILTINS.has(u.name) && !u.arrayLength && !/^mat/.test(String(u.type))
+  )
 
   // 1. Generate Properties Block
   const propertyLines: string[] = []
@@ -743,7 +772,9 @@ ${pad(dedent(body), 16)}
  */
 export function transpileToGodotShader(options: EngineExportOptions): string {
   const sp = splitGlsl(options.shaderSource)
-  const uniforms = mergeUniforms(options, sp).filter((u) => !ENGINE_BUILTINS.has(u.name))
+  const uniforms = mergeUniforms(options, sp).filter(
+    (u) => !ENGINE_BUILTINS.has(u.name) && !u.arrayLength && !/^mat/.test(String(u.type))
+  )
 
   // 1. Generate Godot uniform declarations
   const godotUniforms: string[] = []
@@ -840,7 +871,9 @@ function glslLiteral(type: string, val: unknown): string {
  */
 export function transpileToShadertoy(options: EngineExportOptions): string {
   const sp = splitGlsl(options.shaderSource)
-  const uniforms = mergeUniforms(options, sp).filter((u) => !ENGINE_BUILTINS.has(u.name))
+  const uniforms = mergeUniforms(options, sp).filter(
+    (u) => !ENGINE_BUILTINS.has(u.name) && !u.arrayLength && !/^mat/.test(String(u.type))
+  )
   const declared = new Map(sp.uniforms.map((d) => [d.name, d.type]))
   const glslType = (u: ParsedUniform) => {
     const d = declared.get(u.name)
@@ -943,19 +976,24 @@ export function transpileToUE5(
   uniformsOrOptions?: ParsedUniform[] | EngineExportOptions
 ): UE5TranspileResult {
   let source = ""
-  let uniforms: ParsedUniform[] = []
+  let exportOptions: EngineExportOptions = { shaderSource: "" }
 
   if (typeof shaderSourceOrOptions === "object" && "shaderSource" in shaderSourceOrOptions) {
     source = shaderSourceOrOptions.shaderSource
-    uniforms = resolveUniforms(shaderSourceOrOptions)
+    exportOptions = shaderSourceOrOptions
   } else {
     source = String(shaderSourceOrOptions || "")
     if (Array.isArray(uniformsOrOptions)) {
-      uniforms = uniformsOrOptions
+      exportOptions = { shaderSource: source, parsedUniforms: uniformsOrOptions }
     } else if (uniformsOrOptions && typeof uniformsOrOptions === "object" && "shaderSource" in uniformsOrOptions) {
-      uniforms = resolveUniforms(uniformsOrOptions)
+      exportOptions = { ...uniformsOrOptions, shaderSource: source }
+    } else {
+      exportOptions = { shaderSource: source }
     }
   }
+
+  const sp = splitGlsl(source)
+  const uniforms = mergeUniforms(exportOptions, sp).filter((u) => !ENGINE_BUILTINS.has(u.name))
 
   const params: UE5Parameter[] = uniforms.map((u) => {
     let ue5Type = "ScalarParameter"
@@ -1133,6 +1171,30 @@ ${result.materialFunctionHLSL}
 `
 }
 
+/** Splits top-level comma-separated call arguments at `openParenIndex`, returning `[args, closeParenIndex]`. */
+function parseCallArgs(src: string, openParenIndex: number): [string[], number] | null {
+  if (src[openParenIndex] !== "(") return null
+  let depth = 0
+  let start = openParenIndex + 1
+  const args: string[] = []
+  for (let i = openParenIndex; i < src.length; i++) {
+    const c = src[i]
+    if (c === "(" || c === "[" || c === "{") depth++
+    else if (c === ")" || c === "]" || c === "}") {
+      depth--
+      if (depth === 0) {
+        const tail = src.slice(start, i).trim()
+        if (tail.length > 0 || args.length > 0) args.push(tail)
+        return [args, i]
+      }
+    } else if (c === "," && depth === 1) {
+      args.push(src.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  return null
+}
+
 /**
  * Transpiles shader code and active uniforms into Blender Cycles Open Shading Language (OSL).
  */
@@ -1141,72 +1203,120 @@ export function transpileToBlenderOSL(
   uniformsOrOptions?: ParsedUniform[] | EngineExportOptions
 ): string {
   let source = ""
-  let uniforms: ParsedUniform[] = []
+  let exportOptions: EngineExportOptions = { shaderSource: "" }
 
   if (typeof shaderSourceOrOptions === "object" && "shaderSource" in shaderSourceOrOptions) {
     source = shaderSourceOrOptions.shaderSource
-    uniforms = resolveUniforms(shaderSourceOrOptions)
+    exportOptions = shaderSourceOrOptions
   } else {
     source = String(shaderSourceOrOptions || "")
     if (Array.isArray(uniformsOrOptions)) {
-      uniforms = uniformsOrOptions
+      exportOptions = { shaderSource: source, parsedUniforms: uniformsOrOptions }
     } else if (uniformsOrOptions && typeof uniformsOrOptions === "object" && "shaderSource" in uniformsOrOptions) {
-      uniforms = resolveUniforms(uniformsOrOptions)
+      exportOptions = { ...uniformsOrOptions, shaderSource: source }
+    } else {
+      exportOptions = { shaderSource: source }
     }
   }
+
+  const sp = splitGlsl(source)
+  const uniforms = mergeUniforms(exportOptions, sp).filter(
+    (u) => !ENGINE_BUILTINS.has(u.name) && !u.arrayLength && !/^mat/.test(String(u.type))
+  )
 
   const paramList = uniforms
     .map((u) => {
       let oslType = "float"
       let defVal = "0.0"
       const t = String(u.type)
+      const uVal = exportOptions.uniformValues?.[u.name]?.value
       if (t === "vec2" || t === "vec2f") {
         oslType = "point"
-        defVal = "point(0.0, 0.0, 0.0)"
-      } else if (t === "vec3" || t === "color" || t === "vec3f" || u.kind === "color") {
+        const arr = Array.isArray(uVal) ? uVal : null
+        defVal = arr ? `point(${fmtFloat(Number(arr[0] ?? 0))}, ${fmtFloat(Number(arr[1] ?? 0))}, 0.0)` : "point(0.0, 0.0, 0.0)"
+      } else if (t === "vec3" || t === "vec4" || t === "color" || t === "vec3f" || t === "vec4f" || u.kind === "color") {
         oslType = "color"
-        defVal = "color(1.0, 1.0, 1.0)"
+        const arr = Array.isArray(uVal) ? uVal : null
+        defVal = arr ? `color(${fmtFloat(Number(arr[0] ?? 1))}, ${fmtFloat(Number(arr[1] ?? 1))}, ${fmtFloat(Number(arr[2] ?? 1))})` : "color(1.0, 1.0, 1.0)"
       } else {
-        const val = (u as any).defaultValue
+        const val = typeof uVal === "number" ? uVal : (u as any).defaultValue
         if (typeof val === "number") {
-          defVal = Number.isInteger(val) ? `${val}.0` : String(val)
+          defVal = fmtFloat(val)
         }
       }
       return `    ${oslType} ${u.name} = ${defVal}`
     })
     .join(",\n")
 
-  let inlinedBody = ""
-  if (source.includes("BSDF =")) {
-    inlinedBody = source
-  } else {
-    // Extract main if present, else translate whole source
-    const rawBody = extractMainBody(source) ?? source
-
-    // Translate GLSL types and built-ins to OSL (token-aware)
+  const translateOsl = (rawCode: string): string => {
+    const local = localVariables(rawCode, ["time", "resolution"])
     const rules = new Map<string, IdentRule>()
     rules.set("gl_FragCoord", eatSwizzle("point(u, v, 0.0)"))
     rules.set("u_resolution", eatSwizzle("point(1.0, 1.0, 0.0)"))
     rules.set("u_time", "time")
-    rules.set("vec2", "point")
+    if (!local.has("time")) rules.set("time", "time")
+    rules.set("vec2", ({ src, end }) => {
+      let k = end
+      while (src[k] === " " || src[k] === "\t") k++
+      if (src[k] !== "(") return "point"
+      const parsed = parseCallArgs(src, k)
+      if (!parsed) return "point"
+      const [args, close] = parsed
+      const inner = args.map(translateOsl)
+      if (inner.length === 1) return { to: `point(${inner[0]}, ${inner[0]}, 0.0)`, end: close + 1 }
+      if (inner.length === 2) return { to: `point(${inner[0]}, ${inner[1]}, 0.0)`, end: close + 1 }
+      return { to: `point(${inner.slice(0, 3).join(", ")})`, end: close + 1 }
+    })
     rules.set("vec3", "color")
-    rules.set("vec4", "color")
+    rules.set("vec4", ({ src, end }) => {
+      let k = end
+      while (src[k] === " " || src[k] === "\t") k++
+      if (src[k] !== "(") return "color"
+      const parsed = parseCallArgs(src, k)
+      if (!parsed) return "color"
+      const [args, close] = parsed
+      const inner = args.map(translateOsl)
+      if (inner.length >= 3) return { to: `color(${inner[0]}, ${inner[1]}, ${inner[2]})`, end: close + 1 }
+      if (inner.length === 2) return { to: `color(${inner[0]})`, end: close + 1 }
+      return { to: `color(${inner[0] ?? "1.0"})`, end: close + 1 }
+    })
     rules.set("mat3", "matrix")
     rules.set("mat4", "matrix")
-    rules.set("fract", "fmod")
+    rules.set("fract", ({ src, end }) => {
+      let k = end
+      while (src[k] === " " || src[k] === "\t") k++
+      if (src[k] !== "(") return "fmod"
+      const parsed = parseCallArgs(src, k)
+      if (!parsed) return "fmod"
+      const [args, close] = parsed
+      const expr = translateOsl(args.join(", "))
+      return { to: `fmod(${expr}, 1.0)`, end: close + 1 }
+    })
+    rules.set("mod", "fmod")
+    rules.set("dFdx", "Dx")
+    rules.set("dFdy", "Dy")
     rules.set("texture2D", "texture")
-    let oslBody = rewriteIdentifiers(rawBody, rules)
+    rules.set("texture", "texture")
+    return rewriteIdentifiers(rawCode, rules)
+  }
 
-    if (/\b(?:fragColor|gl_FragColor)\s*=/.test(oslBody)) {
-      oslBody = oslBody
-        .replace(
-          /\b(?:fragColor|gl_FragColor)\s*=\s*(?:color|vec4)\(([^,]+),\s*([^,]+),\s*([^,]+)[^)]*\);/g,
-          "color finalColor = color($1, $2, $3);\n    BSDF = finalColor * diffuse(N);"
-        )
-        .replace(
-          /\b(?:fragColor|gl_FragColor)\s*=\s*([^;]+);/g,
-          "color finalColor = color($1);\n    BSDF = finalColor * diffuse(N);"
-        )
+  let preludeBlock = ""
+  let inlinedBody = ""
+  if (source.includes("BSDF =")) {
+    inlinedBody = source
+  } else {
+    preludeBlock = sp.prelude ? translateOsl(sp.prelude) : ""
+    let oslBody = translateOsl(sp.body)
+
+    const outTarget = sp.outName || "fragColor"
+    const assignRe = new RegExp(String.raw`\b(?:${outTarget}|fragColor|gl_FragColor)\s*=\s*([^;]+);`, "g")
+    if (assignRe.test(oslBody)) {
+      assignRe.lastIndex = 0
+      oslBody = oslBody.replace(assignRe, (_m, rhs) => {
+        const trimmedRhs = String(rhs).trim()
+        const expr = trimmedRhs.startsWith("color(") ? trimmedRhs : `color(${trimmedRhs})`
+        return `color finalColor = ${expr};\n    BSDF = finalColor * diffuse(N);`
+      })
     } else if (/\bcol\b/.test(oslBody)) {
       oslBody = `${oslBody.trim()}\n    BSDF = col * diffuse(N);`
     } else {
@@ -1217,7 +1327,7 @@ export function transpileToBlenderOSL(
 
   return `
 #include <stdosl.h>
-
+${preludeBlock ? "\n" + preludeBlock.trim() + "\n" : ""}
 shader ShaderStudioMaterial(
 ${paramList}${paramList.length ? "," : ""}
     output closure color BSDF = 0
@@ -1257,7 +1367,7 @@ export function generateHtmlEmbed(options: HtmlEmbedOptions): string {
   <canvas id="shader-canvas" style="width: 100%; height: 100%; display: block;"></canvas>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
 <script>
 (function() {
   var container = document.getElementById('shader-container');
@@ -1280,6 +1390,7 @@ ${indent(escapeTemplate(vertex))}
 ${indent(escapeTemplate(fragment))}
     \`,
     uniforms: uniforms,
+    extensions: { derivatives: true },
     transparent: true
   });
 
@@ -1324,8 +1435,10 @@ export interface ExportProject {
   parsedUniforms?: ParsedUniform[]
   uniformValues?: Record<string, UniformValue>
   shaderName?: string
-  /** glTF only: baked PBR maps (data URLs) to embed. */
-  bakedMaps?: Record<string, { dataUrl?: string }>
+  /** glTF only: baked PBR maps to embed. */
+  bakedMaps?: Record<string, GltfBakedMapInput>
+  bakedWidth?: number
+  bakedHeight?: number
 }
 
 export type ExportError = { error: string; line?: number }
@@ -1603,7 +1716,10 @@ export async function generateExport(target: ExportTarget, project: ExportProjec
 function createGltfFor(project: ExportProject, shaderSource: string | undefined): string {
   return createGltfBundle("ShaderStudio_Material", false, {
     shaderSource,
+    shaderLanguage: "glsl",
     uniformValues: project.uniformValues,
     bakedMaps: project.bakedMaps,
+    width: project.bakedWidth,
+    height: project.bakedHeight,
   })
 }

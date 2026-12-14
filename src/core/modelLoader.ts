@@ -20,11 +20,15 @@ const objLoader = new OBJLoader()
 function extractAndNormalizeGeometry(rootObject: THREE.Object3D, modelName: string): ParsedGeometry {
   const geometries: THREE.BufferGeometry[] = []
 
+  rootObject.updateMatrixWorld(true)
+
   rootObject.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh
       if (mesh.geometry) {
-        geometries.push(mesh.geometry.clone())
+        const cloned = mesh.geometry.clone()
+        cloned.applyMatrix4(mesh.matrixWorld)
+        geometries.push(cloned)
       }
     }
   })
@@ -41,7 +45,10 @@ function extractAndNormalizeGeometry(rootObject: THREE.Object3D, modelName: stri
   for (const geom of geometries) {
     // Ensure non-indexed for direct triangle rendering across all adapters
     const nonIndexed = geom.index ? geom.toNonIndexed() : geom
-    nonIndexed.computeVertexNormals()
+    // Preserve authored normals when present; only synthesize when missing.
+    if (!nonIndexed.getAttribute("normal")) {
+      nonIndexed.computeVertexNormals()
+    }
 
     const posAttr = nonIndexed.getAttribute("position")
     const normAttr = nonIndexed.getAttribute("normal")
@@ -111,11 +118,15 @@ function extractAndNormalizeGeometry(rootObject: THREE.Object3D, modelName: stri
 /**
  * Parses GLTF / GLB binary or JSON from an ArrayBuffer or URL.
  */
-export async function parseGLTF(data: ArrayBuffer, name = "model.glb"): Promise<ParsedGeometry> {
+export async function parseGLTF(
+  data: ArrayBuffer,
+  name = "model.glb",
+  resourcePath = ""
+): Promise<ParsedGeometry> {
   return new Promise((resolve, reject) => {
     gltfLoader.parse(
       data,
-      "",
+      resourcePath,
       (gltf) => {
         try {
           const parsed = extractAndNormalizeGeometry(gltf.scene || gltf.scenes[0], name)

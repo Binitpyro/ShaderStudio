@@ -7,10 +7,18 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
       invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
+      transformCallback?: (callback: (data: unknown) => void, once?: boolean) => number
+      unregisterCallback?: (id: number) => void
     }
     __TAURI__?: {
       core?: {
         invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
+        Channel?: new <T>(onmessage?: (message: T) => void) => {
+          id: number
+          onmessage: (message: T) => void
+          toJSON: () => string
+          [key: string]: unknown
+        }
       }
     }
   }
@@ -18,8 +26,20 @@ declare global {
 
 // In-memory fallback state for browser/test environments
 const inMemoryFs = new Map<string, string>()
+const inMemorySecrets = new Map<SecretProvider, string>()
 let trayCreated = false
 let windowState = { minimized: false, maximized: false, closed: false }
+
+export type SecretProvider = "gemini" | "anthropic" | "openai" | "custom"
+
+const ALLOWED_SECRET_PROVIDERS = new Set<SecretProvider>(["gemini", "anthropic", "openai", "custom"])
+
+function assertSecretProvider(provider: string): SecretProvider {
+  if (!ALLOWED_SECRET_PROVIDERS.has(provider as SecretProvider)) {
+    throw new Error(`Unsupported secret provider: ${provider}`)
+  }
+  return provider as SecretProvider
+}
 
 /**
  * Dynamically resolves default project file path cross-platform.
@@ -45,6 +65,338 @@ export function isTauri(): boolean {
     typeof window !== "undefined" &&
     (Boolean(window.__TAURI_INTERNALS__) || Boolean(window.__TAURI__?.core))
   )
+}
+
+export interface NativeHttpRequest {
+  url: string
+  method: string
+  headers?: Record<string, string>
+  body?: string
+  allowed_local_ports?: number[]
+}
+
+export interface NativeHttpResponse {
+  status: number
+  status_text: string
+  headers: Record<string, string>
+  body: string
+}
+
+export type NativeHttpStreamEvent =
+  | {
+      type: "meta"
+      status: number
+      status_text: string
+      headers: Record<string, string>
+    }
+  | {
+      type: "chunk"
+      data: number[] | Uint8Array | ArrayBuffer
+    }
+  | {
+      type: "done"
+    }
+  | {
+      type: "error"
+      message: string
+    }
+
+const TAURI_IPC_KEY = "__TAURI_TO_IPC_KEY__"
+let fallbackChannelSeq = 1
+
+function toAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason
+  }
+  const msg = typeof reason === "string" && reason ? reason : "The operation was aborted."
+  if (typeof DOMException !== "undefined") {
+    return new DOMException(msg, "AbortError")
+  }
+  const err = new Error(msg)
+  err.name = "AbortError"
+  return err
+}
+
+function createStreamChannel(onMessage: (event: NativeHttpStreamEvent) => void): {
+  ipcArg: unknown
+  cleanup: () => void
+} {
+  const GlobalChannel = typeof window !== "undefined" ? window.__TAURI__?.core?.Channel : undefined
+  if (typeof GlobalChannel === "function") {
+    const channel = new GlobalChannel<NativeHttpStreamEvent>(onMessage)
+    return {
+      ipcArg: channel,
+      cleanup: () => {
+        try {
+          window.__TAURI_INTERNALS__?.unregisterCallback?.(channel.id)
+        } catch {
+          /* ignore */
+        }
+      },
+    }
+  }
+
+  const transformCallback =
+    typeof window !== "undefined" ? window.__TAURI_INTERNALS__?.transformCallback : undefined
+
+  if (typeof transformCallback === "function") {
+    let nextIndex = 0
+    let endIndex: number | undefined
+    const pending: Record<number, NativeHttpStreamEvent> = {}
+    let cleaned = false
+
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      try {
+        window.__TAURI_INTERNALS__?.unregisterCallback?.(id)
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const id = transformCallback((raw: unknown) => {
+      if (!raw || typeof raw !== "object") return
+      const envelope = raw as Record<string, unknown>
+
+      // Direct event payload (e.g. unit test mocks invoking callback directly with NativeHttpStreamEvent)
+      if (!("index" in envelope) && typeof envelope.type === "string") {
+        onMessage(envelope as unknown as NativeHttpStreamEvent)
+        return
+      }
+
+      const index = typeof envelope.index === "number" ? envelope.index : nextIndex
+      if ("end" in envelope) {
+        if (index === nextIndex) {
+          cleanup()
+        } else {
+          endIndex = index
+        }
+        return
+      }
+
+      const msg = envelope.message as NativeHttpStreamEvent | undefined
+      if (!msg) return
+      if (index === nextIndex) {
+        onMessage(msg)
+        nextIndex++
+        while (nextIndex in pending) {
+          const queued = pending[nextIndex]
+          delete pending[nextIndex]
+          onMessage(queued)
+          nextIndex++
+        }
+        if (nextIndex === endIndex) {
+          cleanup()
+        }
+      } else {
+        pending[index] = msg
+      }
+    }, false)
+
+    const ipcArg = {
+      id,
+      onmessage: onMessage,
+      [TAURI_IPC_KEY]: () => `__CHANNEL__:${id}`,
+      toJSON: () => `__CHANNEL__:${id}`,
+    }
+    return { ipcArg, cleanup }
+  }
+
+  // Fallback for tests mocking only window.__TAURI_INTERNALS__.invoke
+  const id = fallbackChannelSeq++
+  const ipcArg = {
+    id,
+    onmessage: onMessage,
+    [TAURI_IPC_KEY]: () => `__CHANNEL__:${id}`,
+    toJSON: () => `__CHANNEL__:${id}`,
+  }
+  return { ipcArg, cleanup: () => {} }
+}
+
+function toUint8Array(data: number[] | Uint8Array | ArrayBuffer): Uint8Array {
+  if (data instanceof Uint8Array) return data
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  return new Uint8Array(data)
+}
+
+/**
+ * Executes an HTTP request natively via Tauri's Rust backend, bypassing all browser/WebView CORS restrictions.
+ */
+export async function nativeHttpFetch(request: NativeHttpRequest): Promise<Response> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime not available")
+  }
+  const res = await invokeTauri<NativeHttpResponse>("http_fetch_native", { request })
+  const isNullBodyStatus = res.status < 200 || res.status === 204 || res.status === 205 || res.status === 304
+  return new Response(isNullBodyStatus ? null : res.body, {
+    status: res.status,
+    statusText: res.status_text,
+    headers: res.headers,
+  })
+}
+
+/**
+ * Executes a streaming HTTP request natively via Tauri IPC Channel, returning a Response backed
+ * by an incremental ReadableStream<Uint8Array> and cancelling the underlying Rust task on abort.
+ */
+export async function nativeHttpStreamFetch(
+  request: NativeHttpRequest,
+  signal?: AbortSignal
+): Promise<Response> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime not available")
+  }
+  if (signal?.aborted) {
+    throw toAbortError(signal.reason)
+  }
+
+  const requestId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `http_stream_${Date.now()}_${Math.random().toString(36).slice(2)}`
+
+  let settledMeta = false
+  let closed = false
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+  let resolveMeta!: (res: Response) => void
+  let rejectMeta!: (err: Error) => void
+
+  const metaPromise = new Promise<Response>((resolve, reject) => {
+    resolveMeta = resolve
+    rejectMeta = reject
+  })
+
+  const abortNative = () => {
+    invokeTauri<void>("http_abort_native", { requestId }).catch(() => {})
+  }
+
+  let cleanupChannel = () => {}
+  const removeAbortListener = () => {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort)
+    }
+  }
+
+  const failAll = (err: Error) => {
+    if (closed) return
+    closed = true
+    removeAbortListener()
+    cleanupChannel()
+    if (!settledMeta) {
+      settledMeta = true
+      rejectMeta(err)
+    } else {
+      try {
+        streamController?.error(err)
+      } catch {
+        /* stream already closed/errored */
+      }
+    }
+  }
+
+  const onAbort = () => {
+    abortNative()
+    failAll(toAbortError(signal?.reason))
+  }
+
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true })
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller
+    },
+    cancel() {
+      if (closed) return
+      closed = true
+      removeAbortListener()
+      cleanupChannel()
+      abortNative()
+    },
+  })
+
+  const { ipcArg, cleanup } = createStreamChannel((event) => {
+    if (closed) return
+    switch (event.type) {
+      case "meta": {
+        if (settledMeta) return
+        settledMeta = true
+        const isNullBodyStatus =
+          event.status < 200 || event.status === 204 || event.status === 205 || event.status === 304
+        if (isNullBodyStatus) {
+          closed = true
+          removeAbortListener()
+          cleanup()
+          try {
+            streamController?.close()
+          } catch {
+            /* ignore */
+          }
+          resolveMeta(
+            new Response(null, {
+              status: event.status,
+              statusText: event.status_text,
+              headers: event.headers,
+            })
+          )
+        } else {
+          resolveMeta(
+            new Response(stream, {
+              status: event.status,
+              statusText: event.status_text,
+              headers: event.headers,
+            })
+          )
+        }
+        break
+      }
+      case "chunk": {
+        const bytes = toUint8Array(event.data)
+        if (bytes.byteLength > 0) {
+          try {
+            streamController?.enqueue(bytes)
+          } catch {
+            /* stream already closed */
+          }
+        }
+        break
+      }
+      case "done": {
+        closed = true
+        removeAbortListener()
+        cleanup()
+        if (!settledMeta) {
+          settledMeta = true
+          rejectMeta(new Error("Native stream ended before response headers arrived"))
+          return
+        }
+        try {
+          streamController?.close()
+        } catch {
+          /* ignore */
+        }
+        break
+      }
+      case "error": {
+        failAll(new Error(event.message || "Native stream failed"))
+        break
+      }
+    }
+  })
+  cleanupChannel = cleanup
+
+  invokeTauri<void>("http_stream_native", {
+    request,
+    requestId,
+    onEvent: ipcArg,
+  }).catch((err) => {
+    abortNative()
+    failAll(err instanceof Error ? err : new Error(String(err)))
+  })
+
+  return metaPromise
 }
 
 /**
@@ -133,6 +485,86 @@ export async function loadProjectNative(path?: string): Promise<[string, string]
   return [targetPath, inMemoryFs.get(targetPath)!]
 }
 
+/**
+ * Stores a provider API key in the OS keychain (or in-memory fallback outside Tauri).
+ */
+export async function setSecretNative(provider: SecretProvider, value: string): Promise<void> {
+  const valid = assertSecretProvider(provider)
+  if (isTauri()) {
+    await invokeTauri<void>("set_secret_native", { provider: valid, value })
+    return
+  }
+  if (value.length === 0) {
+    inMemorySecrets.delete(valid)
+  } else {
+    inMemorySecrets.set(valid, value)
+  }
+}
+
+/**
+ * Retrieves a provider API key from the OS keychain (or in-memory fallback outside Tauri).
+ */
+export async function getSecretNative(provider: SecretProvider): Promise<string | null> {
+  const valid = assertSecretProvider(provider)
+  if (isTauri()) {
+    const val = await invokeTauri<string | null>("get_secret_native", { provider: valid })
+    return typeof val === "string" && val.length > 0 ? val : null
+  }
+  return inMemorySecrets.get(valid) ?? null
+}
+
+/**
+ * Deletes a provider API key from the OS keychain (or in-memory fallback outside Tauri).
+ */
+export async function deleteSecretNative(provider: SecretProvider): Promise<void> {
+  const valid = assertSecretProvider(provider)
+  if (isTauri()) {
+    await invokeTauri<void>("delete_secret_native", { provider: valid })
+    return
+  }
+  inMemorySecrets.delete(valid)
+}
+
+/**
+ * Returns the `.shaderstudio` file path passed on startup via CLI / OS file association, if any.
+ */
+export async function getLaunchFileNative(): Promise<string | null> {
+  if (isTauri()) {
+    const file = await invokeTauri<string | null>("get_launch_file_native")
+    return typeof file === "string" && file.length > 0 ? file : null
+  }
+  return null
+}
+
+function toUint8ArrayBytes(data: Uint8Array | ArrayBuffer | string): Uint8Array {
+  if (typeof data === "string") {
+    return new TextEncoder().encode(data)
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data)
+  }
+  return data
+}
+
+/**
+ * Prompts a fresh native save dialog for `.png`/`.webm`/`.gltf`/`.zip`/`.wgsl`/`.glsl` exports and writes bytes atomically.
+ * Returns the chosen path when saved, or `null` when cancelled or running outside Tauri.
+ */
+export async function saveExportBinaryNative(
+  defaultFilename: string,
+  data: Uint8Array | ArrayBuffer | string
+): Promise<string | null> {
+  if (!isTauri()) {
+    return null
+  }
+  const bytes = toUint8ArrayBytes(data)
+  const saved = await invokeTauri<string | null>("save_export_binary_native", {
+    defaultFilename,
+    bytes: Array.from(bytes),
+  })
+  return typeof saved === "string" && saved.length > 0 ? saved : null
+}
+
 // MCP: the native app does not host an MCP server. Agents connect through `scripts/mcp-server.js` (stdio)
 // + `scripts/bridge.js`; the tray item "Connect AI agent (MCP)..." explains how.
 
@@ -213,6 +645,7 @@ export function validateBinarySizeConfig(cargoToml: string): { valid: boolean; f
  */
 export function resetDesktopFallbackState(): void {
   inMemoryFs.clear()
+  inMemorySecrets.clear()
   trayCreated = false
   windowState = { minimized: false, maximized: false, closed: false }
 }

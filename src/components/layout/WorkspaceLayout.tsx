@@ -22,11 +22,16 @@ function useCollapseSync(ref: ReturnType<typeof usePanelRef>, open: boolean) {
   }, [open, ref])
 }
 
+const SPACE_INTERACTIVE_SELECTOR =
+  'button, a[href], [role="button"], [role="switch"], [role="slider"], [role="tab"], [role="radio"], [role="dialog"], [data-space-passthrough]'
+const SPACE_INTERACTIVE_ROLES = new Set(["button", "switch", "slider", "tab", "radio", "dialog"])
+const SPACE_IGNORE_CONTAINER_SELECTOR = ".react-flow, [data-node-graph]"
+
 /**
  * Keyboard shortcuts for Left/Right arrow to step frames,
- * and Space to toggle play/pause when canvas or timeline is focused.
+ * and centralized Space to toggle play/pause (never in inputs, interactive controls, Monaco, or node graph).
  */
-function useWorkspaceShortcuts() {
+export function useWorkspaceShortcuts() {
   const stepFrame = useTransportStore((state) => state.stepFrame)
   const togglePlay = useTransportStore((state) => state.togglePlay)
 
@@ -37,23 +42,47 @@ function useWorkspaceShortcuts() {
 
       const tagName = target.tagName ? target.tagName.toLowerCase() : ""
       // Never intercept inside text inputs, textareas, selects, or contentEditable
-      if (tagName === "input" || tagName === "textarea" || tagName === "select" || target.isContentEditable) {
+      if (
+        tagName === "input" ||
+        tagName === "textarea" ||
+        tagName === "select" ||
+        target.isContentEditable ||
+        Boolean(target.closest?.('[contenteditable]:not([contenteditable="false"])'))
+      ) {
         return
       }
 
       // Monaco editor owns its own arrows and shortcuts
-      if (target.closest(".monaco-editor")) {
+      if (target.closest?.(".monaco-editor")) {
         return
       }
 
-      // Check if timeline drawer or canvas/viewport is focused
-      const isTimeline = Boolean(target.closest('[data-testid="bottom-timeline-drawer"]'))
-      const isCanvasOrStage = Boolean(
-        target.closest('[data-testid="viewport-canvas"], canvas, [data-testid="viewport-container"], [data-center-stage], [data-testid="workspace-layout"]')
-      )
-      const isFocused = isTimeline || isCanvasOrStage || target === document.body
+      const isTimeline = Boolean(target.closest?.('[data-testid="bottom-timeline-drawer"]'))
+      const role = target.getAttribute?.("role")?.toLowerCase()
 
-      if (!isFocused) return
+      if (e.code === "Space") {
+        if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+        // Interactive controls and the node-graph canvas (node palette) own the Space key
+        if (
+          tagName === "button" ||
+          (role && SPACE_INTERACTIVE_ROLES.has(role)) ||
+          target.closest?.(SPACE_INTERACTIVE_SELECTOR) ||
+          (target.closest?.(SPACE_IGNORE_CONTAINER_SELECTOR) && !isTimeline)
+        ) {
+          return
+        }
+        e.preventDefault()
+        togglePlay()
+        return
+      }
+
+      // Check if timeline drawer or canvas/viewport is focused for frame stepping
+      const isCanvasOrStage = Boolean(
+        target.closest?.('[data-testid="viewport-canvas"], canvas, [data-testid="viewport-container"], [data-center-stage], [data-testid="workspace-layout"]')
+      )
+      const isFocused = isTimeline || isCanvasOrStage || (typeof document !== "undefined" && target === document.body)
+
+      if (!isFocused || role === "slider" || target.closest?.('[role="slider"]')) return
 
       if (e.key === "ArrowLeft") {
         e.preventDefault()
@@ -61,13 +90,6 @@ function useWorkspaceShortcuts() {
       } else if (e.key === "ArrowRight") {
         e.preventDefault()
         stepFrame(1)
-      } else if (e.code === "Space") {
-        // Node-graph canvas uses Space to open its node palette
-        if (target.closest(".react-flow, [data-node-graph]") && !isTimeline) {
-          return
-        }
-        e.preventDefault()
-        togglePlay()
       }
     }
 

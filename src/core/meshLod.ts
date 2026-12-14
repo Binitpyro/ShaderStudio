@@ -52,8 +52,9 @@ export function selectLodByDistance(
 }
 
 /**
- * Decimates vertex positions Float32Array buffer according to the requested LOD level.
- * @param positions Interleaved or contiguous vertex position coordinates (e.g. [x, y, z])
+ * Decimates non-indexed triangle geometry buffer according to the requested LOD level.
+ * Strides by full triangles (`3 * stride` floats) so triangles are never torn across vertices.
+ * @param positions Interleaved or contiguous triangle vertex buffer (e.g. [x, y, z, ...])
  * @param targetLod The target level of detail
  * @param stride Number of floats per vertex (default 3: x, y, z)
  */
@@ -66,19 +67,20 @@ export function decimateGeometryBuffer(
     return new Float32Array(positions)
   }
 
-  const totalVertices = Math.floor(positions.length / stride)
-  if (totalVertices <= 4) {
+  const triStride = stride * 3
+  const totalTriangles = Math.floor(positions.length / triStride)
+  if (totalTriangles <= 2) {
     return new Float32Array(positions)
   }
 
   const step = targetLod === "lod1" ? 2 : 4
-  const targetVertices = Math.max(1, Math.floor(totalVertices / step))
-  const decimated = new Float32Array(targetVertices * stride)
+  const targetTriangles = Math.max(1, Math.floor(totalTriangles / step))
+  const decimated = new Float32Array(targetTriangles * triStride)
 
-  for (let i = 0; i < targetVertices; i++) {
-    const srcIndex = i * step * stride
-    const dstIndex = i * stride
-    for (let s = 0; s < stride; s++) {
+  for (let t = 0; t < targetTriangles; t++) {
+    const srcIndex = t * step * triStride
+    const dstIndex = t * triStride
+    for (let s = 0; s < triStride; s++) {
       decimated[dstIndex + s] = positions[srcIndex + s]
     }
   }
@@ -88,18 +90,20 @@ export function decimateGeometryBuffer(
 
 /**
  * Decimates indexed triangle buffer according to requested LOD level.
+ * Always emits complete 3-index triangles.
  */
 export function decimateIndices(
   indices: Uint16Array | Uint32Array,
   targetLod: LodLevel
 ): Uint16Array | Uint32Array {
+  const totalTriangles = Math.floor(indices.length / 3)
   if (targetLod === "lod0") {
     return indices instanceof Uint16Array ? new Uint16Array(indices) : new Uint32Array(indices)
   }
 
-  const totalTriangles = Math.floor(indices.length / 3)
   if (totalTriangles <= 2) {
-    return indices instanceof Uint16Array ? new Uint16Array(indices) : new Uint32Array(indices)
+    const trimmed = indices.subarray(0, totalTriangles * 3)
+    return indices instanceof Uint16Array ? new Uint16Array(trimmed) : new Uint32Array(trimmed)
   }
 
   const step = targetLod === "lod1" ? 2 : 4

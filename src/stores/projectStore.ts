@@ -1,5 +1,7 @@
 import { create } from "zustand"
 import type { Node, Edge } from "@xyflow/react"
+import { getAudioEngine } from "@/audio/audioRegistry"
+import { resetCachedAdapterUniforms } from "@/adapters/activeAdapter"
 import { compileGraph, type GraphNodeData, type RenderQueue } from "@/core/graphCompiler"
 import type { EnvironmentPreset } from "@/core/environmentGenerator"
 import {
@@ -196,6 +198,93 @@ export function languageForBackend(backend: BackendType): ShaderLanguage {
   return backend === "webgpu" ? "wgsl" : "glsl"
 }
 
+export function normalizeEditorTab(tab: EditorTab, backend: BackendType): EditorTab {
+  if (backend === "webgpu") {
+    return tab === "fragment" || tab === "vertex" ? "render" : tab
+  }
+  return tab === "render" || tab === "compute" ? "fragment" : tab
+}
+
+export type ShaderFileTarget =
+  | { kind: "render"; language: ShaderLanguage; preferredBackend: BackendType; tab: EditorTab }
+  | { kind: "compute"; language: "wgsl"; preferredBackend: "webgpu"; tab: "compute" }
+  | { kind: "vertex"; language: "glsl"; preferredBackend: "webgl2"; tab: "vertex" }
+
+export function detectShaderFileTarget(filePath: string): ShaderFileTarget | null {
+  const lower = filePath.toLowerCase()
+  if (lower.endsWith(".compute.wgsl") || lower.endsWith(".comp.wgsl")) {
+    return { kind: "compute", language: "wgsl", preferredBackend: "webgpu", tab: "compute" }
+  }
+  if (lower.endsWith(".wgsl")) {
+    return { kind: "render", language: "wgsl", preferredBackend: "webgpu", tab: "render" }
+  }
+  if (lower.endsWith(".vert")) {
+    return { kind: "vertex", language: "glsl", preferredBackend: "webgl2", tab: "vertex" }
+  }
+  if (lower.endsWith(".glsl") || lower.endsWith(".frag")) {
+    return { kind: "render", language: "glsl", preferredBackend: "webgl2", tab: "fragment" }
+  }
+  return null
+}
+
+/**
+ * Route a shader file into the matching store slot by extension instead of blindly overwriting the active backend.
+ */
+export function applyShaderFileToStore(
+  filePath: string,
+  content: string,
+  opts?: { switchBackend?: boolean; switchTab?: boolean; markDirty?: boolean }
+): ShaderFileTarget | null {
+  const target = detectShaderFileTarget(filePath)
+  if (!target) return null
+  const store = useProjectStore.getState()
+
+  if (target.kind === "compute") {
+    store.setComputeShaderSource(content)
+  } else if (target.kind === "vertex") {
+    store.setVertexShaderSource(content)
+  } else {
+    store.setShaderSource(content, target.language)
+  }
+
+  if (opts?.switchBackend && languageForBackend(store.activeBackend) !== target.language) {
+    useProjectStore.getState().setActiveBackend(target.preferredBackend)
+  }
+
+  if (opts?.switchTab) {
+    const currentBackend = useProjectStore.getState().activeBackend
+    if (languageForBackend(currentBackend) === target.language) {
+      useProjectStore.getState().setActiveEditorTab(target.tab)
+    }
+  }
+
+  if (opts?.markDirty === false) {
+    useProjectStore.getState().setHasUnsavedChanges(false)
+  }
+
+  return target
+}
+
+function stopActiveAudio(): void {
+  try {
+    const engine = getAudioEngine()
+    if (engine?.getIsPlaying()) {
+      engine.pause()
+    }
+  } catch {
+    // Audio engine not loaded or unavailable
+  }
+}
+
+function resetSessionRuntime(): void {
+  stopActiveAudio()
+  try {
+    resetCachedAdapterUniforms?.()
+  } catch {
+    // Adapter cache unavailable in isolated test environments
+  }
+}
+
 /**
  * Optional provider returning the live React Flow graph (with current positions). NodeGraph registers one
  * so save/export serialise real positions without the store tracking every drag tick.
@@ -250,6 +339,7 @@ interface ProjectState {
   // Project management
   currentProjectName: string | null
   currentProjectId: string | null
+  currentProjectCreatedAt: number | null
   hasUnsavedChanges: boolean
   selectedNodeId: string | null
   // Memory Budget System (R5b)
@@ -370,21 +460,13 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
   activeVariationId: null,
   currentProjectName: "Iridescent Torus Hero",
   currentProjectId: null,
+  currentProjectCreatedAt: Date.now(),
   hasUnsavedChanges: false,
   selectedNodeId: null,
   memoryBudget: createDefaultMemoryBudget(),
 
   setActiveBackend: (backend) => set((state) => {
-    let nextTab = state.activeEditorTab
-    if (backend === "webgpu") {
-      if (nextTab === "fragment" || nextTab === "vertex") {
-        nextTab = "render"
-      }
-    } else {
-      if (nextTab === "render") {
-        nextTab = "fragment"
-      }
-    }
+    const nextTab = normalizeEditorTab(state.activeEditorTab, backend)
 
     // Never overwrite user code. Only a still-empty slot of a project that already has code in the
     // other language is seeded with that language's starter so the new backend has something to run.
@@ -598,9 +680,12 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
   },
 
   resetProject: () => {
+    resetSessionRuntime()
     set({
       currentProjectName: "Untitled",
       currentProjectId: null,
+      currentProjectCreatedAt: Date.now(),
+      activeShaderPath: null,
       wgslSource: "",
       glslSource: "",
       shaderSource: "",
@@ -617,6 +702,7 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
       variations: [],
       activeVariationId: null,
       audioBindings: {},
+      isAudioPlaying: false,
       environmentSettings: {
         preset: "studio_warm",
         exposure: 1.0,
@@ -633,16 +719,20 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
   },
 
   loadStarterScene: () => {
+    resetSessionRuntime()
     const isWebGpu = get().activeBackend === "webgpu"
     set({
       currentProjectName: "Iridescent Torus Hero",
       currentProjectId: null,
+      currentProjectCreatedAt: Date.now(),
+      activeShaderPath: null,
       wgslSource: STARTER_WGSL,
       glslSource: STARTER_GLSL,
       shaderSource: isWebGpu ? STARTER_WGSL : STARTER_GLSL,
       vertexShaderSource: STARTER_VERT_GLSL,
       computeShaderSource: "",
       activeEditorTab: isWebGpu ? "render" : "fragment",
+      parsedUniforms: [],
       uniformValues: { ...STARTER_UNIFORMS },
       graphUniforms: [],
       textureResources: [],
@@ -651,6 +741,7 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
       variations: [...STARTER_VARIATIONS],
       activeVariationId: null,
       audioBindings: { ...STARTER_AUDIO_BINDINGS },
+      isAudioPlaying: false,
       environmentSettings: { ...STARTER_ENVIRONMENT },
       memoryBudget: createDefaultMemoryBudget(),
       renderQueue: STARTER_QUEUE,
@@ -662,46 +753,70 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
   },
 
   loadProjectData: (data) => {
+    resetSessionRuntime()
     const sources = resolveLoadedSources(data)
+    const currentTab = get().activeEditorTab
+    const normalizedTab = normalizeEditorTab(currentTab, data.backend)
+    const nextTab: EditorTab =
+      data.backend === "webgpu"
+        ? normalizedTab === "compute" && data.shaderSources?.compute
+          ? "compute"
+          : "render"
+        : normalizedTab === "vertex" && data.shaderSources?.vertex
+          ? "vertex"
+          : "fragment"
+    const createdAt =
+      typeof data.createdAt === "number" && Number.isFinite(data.createdAt) && data.createdAt > 0
+        ? data.createdAt
+        : Date.now()
+
     set({
-    activeBackend: data.backend,
-    _graphNodes: data.graphNodes || [],
-    _graphEdges: data.graphEdges || [],
-    renderQueue: compileQueue(data.graphNodes || [], data.graphEdges || []),
-    uniformValues: data.uniformValues || {},
-    graphUniforms: data.graphUniforms || [],
-    wgslSource: sources.wgsl,
-    glslSource: sources.glsl,
-    shaderSource: data.backend === "webgpu" ? sources.wgsl : sources.glsl,
-    computeShaderSource: data.shaderSources?.compute || "",
-    vertexShaderSource: data.shaderSources?.vertex || "",
-    selectedNodeId: null,
-    audioSourceType: data.audioSettings?.sourceType || "builtin",
-    audioVolume: data.audioSettings?.volume ?? 0.8,
-    audioGain: data.audioSettings?.gain ?? 1.2,
-    audioSmoothing: data.audioSettings?.smoothing ?? 0.8,
-    audioBindings: data.audioBindings || {},
-    variations: data.variations || [],
-    environmentSettings: {
-      preset: "studio_warm",
-      exposure: 1.0,
-      rotation: 0.0,
-      backgroundBlur: 0.0,
-      showSkybox: false,
-      ...(data.environmentSettings || {}),
-    },
-    memoryBudget: data.memoryBudget ? { ...createDefaultMemoryBudget(), ...data.memoryBudget } : createDefaultMemoryBudget(),
-    activeVariationId: null,
-    currentProjectName: data.name,
-    currentProjectId: data.projectId ?? null,
-    hasUnsavedChanges: false,
-    recompileTrigger: get().recompileTrigger + 1,
+      activeBackend: data.backend,
+      activeEditorTab: nextTab,
+      activeShaderPath: null,
+      _graphNodes: data.graphNodes || [],
+      _graphEdges: data.graphEdges || [],
+      renderQueue: compileQueue(data.graphNodes || [], data.graphEdges || []),
+      parsedUniforms: [],
+      uniformValues: data.uniformValues || {},
+      graphUniforms: data.graphUniforms || [],
+      textureResources: [],
+      wgslSource: sources.wgsl,
+      glslSource: sources.glsl,
+      shaderSource: data.backend === "webgpu" ? sources.wgsl : sources.glsl,
+      computeShaderSource: data.shaderSources?.compute || "",
+      vertexShaderSource: data.shaderSources?.vertex || "",
+      selectedNodeId: null,
+      audioSourceType: data.audioSettings?.sourceType || "builtin",
+      isAudioPlaying: false,
+      audioVolume: data.audioSettings?.volume ?? 0.8,
+      audioGain: data.audioSettings?.gain ?? 1.2,
+      audioSmoothing: data.audioSettings?.smoothing ?? 0.8,
+      audioBindings: data.audioBindings || {},
+      variations: data.variations || [],
+      environmentSettings: {
+        preset: "studio_warm",
+        exposure: 1.0,
+        rotation: 0.0,
+        backgroundBlur: 0.0,
+        showSkybox: false,
+        ...(data.environmentSettings || {}),
+      },
+      memoryBudget: data.memoryBudget ? { ...createDefaultMemoryBudget(), ...data.memoryBudget } : createDefaultMemoryBudget(),
+      activeVariationId: null,
+      currentProjectName: data.name,
+      currentProjectId: data.projectId ?? null,
+      currentProjectCreatedAt: createdAt,
+      lastCompileError: null,
+      hasUnsavedChanges: false,
+      recompileTrigger: get().recompileTrigger + 1,
     })
   },
 
   exportProjectData: () => {
     const state = get()
     const live = liveGraphProvider?.()
+    const now = Date.now()
     return {
       projectId: state.currentProjectId ?? undefined,
       name: state.currentProjectName || "Untitled",
@@ -727,8 +842,8 @@ export const useProjectStore = create<ProjectState>((set, get, api) => {
       variations: state.variations,
       environmentSettings: state.environmentSettings,
       memoryBudget: state.memoryBudget,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: state.currentProjectCreatedAt ?? now,
+      updatedAt: now,
     }
   },
 
