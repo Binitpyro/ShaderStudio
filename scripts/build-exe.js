@@ -4,10 +4,9 @@
  * 
  * Standalone Windows Executable (.exe) Packager for ShaderStudio.
  * 
- * 1. Checks if web assets exist in dist/; if not (or if --full passed), runs build-all.js.
- * 2. Compiles crates/shaderstudio_desktop into a standalone release executable.
- * 3. Embeds all dist/ assets (HTML, CSS, JS, WebAssembly, SVGs) in-memory inside the binary.
- * 4. Outputs ShaderStudio.exe to the workspace root (not dist/, to keep embedding clean).
+ * Compiles src-tauri into a native standalone release desktop application
+ * with an embedded WebView2 window, native dialogs, and system tray.
+ * Outputs ShaderStudio.exe to the workspace root.
  */
 
 import { spawnSync } from "node:child_process";
@@ -17,6 +16,9 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
+
+// Ensure rustc has adequate thread stack for LTO and macro expansion on Windows MSVC
+process.env.RUST_MIN_STACK = process.env.RUST_MIN_STACK || "67108864";
 
 // ANSI Color Helpers
 const colors = {
@@ -49,16 +51,29 @@ function formatBytes(bytes) {
   return `${mb.toFixed(2)} MB`;
 }
 
+function getDirSizeBytes(dirPath) {
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) total += getDirSizeBytes(full);
+    else if (entry.isFile()) total += fs.statSync(full).size;
+  }
+  return total;
+}
+
 function runCommand(command, args, cwd = ROOT) {
   const line = [command, ...args].join(" ");
   console.log(`  ${colors.dim}$ ${line}${colors.reset}`);
   const startTime = Date.now();
 
-  // Windows needs a shell to run npm.cmd/npx.cmd. Hand it one command string: passing an args array with
-  // shell: true is deprecated (DEP0190). Safe because every caller passes fixed arguments without spaces.
+  const env = {
+    ...process.env,
+    RUST_MIN_STACK: "67108864",
+  };
+
   const res = process.platform === "win32"
-    ? spawnSync(line, { cwd, stdio: "inherit", shell: true })
-    : spawnSync(command, args, { cwd, stdio: "inherit" });
+    ? spawnSync(line, { cwd, stdio: "inherit", shell: true, env })
+    : spawnSync(command, args, { cwd, stdio: "inherit", env });
 
   const duration = ((Date.now() - startTime) / 1000).toFixed(2);
   if (res.status !== 0) {
@@ -69,45 +84,24 @@ function runCommand(command, args, cwd = ROOT) {
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  const forceFull = args.includes("--full");
-
   const totalStart = Date.now();
 
   console.log(`\n${colors.bold}${colors.cyan}================================================================${colors.reset}`);
-  console.log(`  ${colors.bold}ShaderStudio Standalone Windows Executable Builder${colors.reset}`);
+  console.log(`  ${colors.bold}ShaderStudio Native Desktop Executable Builder (Tauri v2)${colors.reset}`);
   console.log(`${colors.bold}${colors.cyan}================================================================${colors.reset}`);
 
-  const distDir = path.join(ROOT, "dist");
-  const indexHtml = path.join(distDir, "index.html");
+  // Step 1: Build the native desktop binary
+  logStep(1, "Compiling Native Desktop Application (Tauri release)");
+  runCommand("npx", ["tauri", "build", "--no-bundle"]);
 
-  // Step 1: Ensure web assets exist
-  if (!fs.existsSync(indexHtml) || forceFull) {
-    logStep(1, "Building web assets first (running scripts/build-all.js)...");
-    runCommand("node", ["scripts/build-all.js"]);
-  } else {
-    logStep(1, "Web assets found in dist/ (use --full to force re-build web assets)");
-    logSuccess("Assets ready for embedding");
-  }
-
-  // Step 2: Compile Rust desktop binary
-  logStep(2, "Compiling Standalone Rust Desktop Binary (crates/shaderstudio_desktop)");
-  runCommand("cargo", [
-    "build",
-    "--release",
-    "--manifest-path",
-    "crates/shaderstudio_desktop/Cargo.toml",
-  ]);
-
-  // Step 3: Copy binary to output locations
-  logStep(3, "Packaging Executable Deliverables");
+  // Step 2: Copy binary to workspace root
+  logStep(2, "Packaging Executable Deliverables");
   const targetExe = path.join(
     ROOT,
-    "crates",
-    "shaderstudio_desktop",
+    "src-tauri",
     "target",
     "release",
-    "shaderstudio_desktop.exe"
+    "shaderstudio-desktop.exe"
   );
 
   if (!fs.existsSync(targetExe)) {
@@ -116,27 +110,34 @@ async function main() {
   }
 
   const rootExe = path.join(ROOT, "ShaderStudio.exe");
-
-  // Only the workspace root gets the exe. Never write it into dist/: the next cargo build would
-  // see a changed dist/ (build.rs also skips *.exe as a second guard) and web deploys would ship it.
   fs.copyFileSync(targetExe, rootExe);
-  const stale = path.join(distDir, "ShaderStudio.exe");
-  if (fs.existsSync(stale)) fs.rmSync(stale);
 
   const exeStat = fs.statSync(rootExe);
   logSuccess(`Created root executable: ShaderStudio.exe (${formatBytes(exeStat.size)})`);
+
+  const distDir = path.join(ROOT, "dist");
+  const distBudget = 15 * 1024 * 1024;
+  let distSummary = "unknown";
+  if (fs.existsSync(distDir)) {
+    const distBytes = getDirSizeBytes(distDir);
+    distSummary = `${formatBytes(distBytes)} / 15.00 MB target`;
+    if (distBytes < distBudget) {
+      logSuccess(`Embedded web bundle (dist/): ${distSummary}`);
+    } else {
+      console.log(`  ${colors.yellow}⚠ Warning:${colors.reset} Embedded web bundle (dist/) is ${distSummary}`);
+    }
+  }
 
   const totalDuration = ((Date.now() - totalStart) / 1000).toFixed(2);
   console.log(`\n${colors.bold}${colors.green}================================================================${colors.reset}`);
   console.log(`  ${colors.bold}${colors.green}✓ Standalone Executable Successfully Generated in ${totalDuration}s!${colors.reset}`);
   console.log(`  File:     ${colors.bold}ShaderStudio.exe${colors.reset} (${formatBytes(exeStat.size)})`);
-  console.log(`  Features: 100% Standalone, Zero Runtime Dependencies, Embedded Assets`);
+  console.log(`  Bundle:   ${distSummary}`);
+  console.log(`  Features: Native Desktop Window (Auto Screen Size / Maximized), System Tray, Hardware Accelerated`);
   console.log(`${colors.bold}${colors.green}================================================================${colors.reset}`);
   console.log(`\n${colors.bold}How to Run:${colors.reset}`);
   console.log(`  1. Double-click ${colors.cyan}ShaderStudio.exe${colors.reset} in Windows Explorer.`);
-  console.log(`  2. Or from terminal: ${colors.dim}.\\ShaderStudio.exe${colors.reset}`);
-  console.log(`     Custom port:      ${colors.dim}.\\ShaderStudio.exe --port 9000${colors.reset}`);
-  console.log(`     Headless server:  ${colors.dim}.\\ShaderStudio.exe --headless${colors.reset}\n`);
+  console.log(`  2. Or from terminal: ${colors.dim}.\\ShaderStudio.exe${colors.reset}\n`);
 }
 
 main().catch((err) => {

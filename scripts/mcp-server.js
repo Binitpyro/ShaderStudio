@@ -2,7 +2,7 @@
 /**
  * Shader Studio MCP Server (Model Context Protocol)
  * Allows Cursor, Claude Desktop, Antigravity, and Windsurf agents to
- * compile, visually inspect, and iterate on WebGPU/WebGL shaders in real-time.
+ * inspect, edit, compile, visually inspect, and transpile shaders in real-time.
  */
 import { createInterface } from "readline"
 import { register } from "node:module"
@@ -12,14 +12,11 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import TEMPLATES_CATALOG from "../src/core/templatesData.json" with { type: "json" }
 
-// Sources are stored as line arrays in `glsl` / `wgsl`; prefer GLSL (the default threejs backend).
 const joinLines = (v) => (Array.isArray(v) ? v.join("\n") : typeof v === "string" ? v : "")
 const templateSource = (t) => joinLines(t.glsl) || joinLines(t.shaderSource) || joinLines(t.wgsl)
-// Graph-only templates (SDF node graphs) have no stored source and the browser bridge has no "load template by id"
-// message, so they cannot be loaded over MCP; they stay listed but are kept out of load_template's enum.
-const LOADABLE_TEMPLATES = TEMPLATES_CATALOG.filter((t) => templateSource(t))
 
 const BRIDGE_BASE_URL = process.env.SHADER_STUDIO_URL || "http://localhost:8642"
+const BRIDGE_TIMEOUT_MS = 15_000
 
 /**
  * Bridge token: env SHADER_STUDIO_BRIDGE_TOKEN wins; otherwise the file `npm run bridge` writes
@@ -39,8 +36,10 @@ function authHeaders() {
   return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
-async function bridgeFetch(endpoint, init) {
-  const res = await fetch(`${BRIDGE_BASE_URL}${endpoint}`, init)
+async function bridgeFetch(endpoint, init = {}) {
+  const timeoutSignal = AbortSignal.timeout(BRIDGE_TIMEOUT_MS)
+  const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal
+  const res = await fetch(`${BRIDGE_BASE_URL}${endpoint}`, { ...init, signal })
   if (!res.ok) {
     const hint = res.status === 401 || res.status === 403 ? " (set SHADER_STUDIO_BRIDGE_TOKEN or run `npm run bridge` so the token file exists)" : ""
     throw new Error(`Bridge returned HTTP ${res.status}: ${await res.text()}${hint}`)
@@ -53,14 +52,9 @@ const postJson = (endpoint, data) =>
 
 const getJson = (endpoint) => bridgeFetch(endpoint, { headers: authHeaders() })
 
-/**
- * The transpilers live in TypeScript (src/core/engineTranspiler.ts, extensionless/"@/" imports). Node >= 22.18 strips
- * types natively; this resolve hook (registered here, no user flags) maps the extensionless imports onto .ts files.
- * Loaded lazily so the server always starts, even if the import fails.
- */
-let transpilersPromise = null
-function loadTranspilers() {
-  transpilersPromise ??= (async () => {
+let tsLoaderPromise = null
+function ensureTsLoader() {
+  tsLoaderPromise ??= (async () => {
     const hooks = `
 let src
 export function initialize(data) { src = data.src }
@@ -74,107 +68,81 @@ export async function resolve(spec, ctx, next) {
 }`
     const srcUrl = pathToFileURL(join(import.meta.dirname, "..", "src")).href + "/"
     register("data:text/javascript," + encodeURIComponent(hooks), { parentURL: import.meta.url, data: { src: srcUrl } })
+  })()
+  return tsLoaderPromise
+}
+
+let schemasPromise = null
+async function loadSchemas() {
+  schemasPromise ??= (async () => {
+    await ensureTsLoader()
+    return import("../src/core/ai/tools/schemas.ts")
+  })()
+  return schemasPromise
+}
+
+let transpilersPromise = null
+async function loadTranspilers() {
+  transpilersPromise ??= (async () => {
+    await ensureTsLoader()
     return import("../src/core/engineTranspiler.ts")
   })()
   return transpilersPromise
 }
 
-const TOOLS = [
-  {
-    name: "render_shader",
-    description: "Compile and render a WebGPU (WGSL), WebGL2 (GLSL), or Three.js shader in Shader Studio, returning compiler diagnostics and a high-resolution canvas snapshot.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        source: {
-          type: "string",
-          description: "Full shader source code (.wgsl or .glsl).",
-        },
-        backend: {
-          type: "string",
-          enum: ["webgpu", "webgl2", "threejs"],
-          description: "Graphics backend to compile and render with (default: webgpu).",
-        },
-        uniforms: {
-          type: "object",
-          description: "Key-value pairs of uniform values to update (e.g. { u_speed: 1.5, u_color: [1, 0, 0] }).",
-        },
-      },
-      required: ["source"],
-    },
+const GET_BRIDGE_STATUS_TOOL = {
+  name: "get_bridge_status",
+  description: "Check whether Shader Studio is running and connected in the browser.",
+  inputSchema: {
+    type: "object",
+    properties: {},
   },
-  {
-    name: "get_viewport_snapshot",
-    description: "Capture the current rendered frame from the Shader Studio canvas as a base64 image.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        width: { type: "number", description: "Optional image width in pixels." },
-        height: { type: "number", description: "Optional image height in pixels." },
-      },
-    },
-  },
-  {
-    name: "get_bridge_status",
-    description: "Check whether Shader Studio is running and connected in the browser.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-  },
-  {
-    name: "list_templates",
-    description: "List all built-in curated production shader templates in Shader Studio (ids, names, categories).",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-  },
-  {
-    name: "load_template",
-    description: "Load a curated production shader template by ID into the active Shader Studio instance and render it, returning a frame snapshot and active uniforms.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        templateId: {
-          type: "string",
-          enum: LOADABLE_TEMPLATES.map((t) => t.id),
-          description: "ID of the curated shader template to load (graph-only SDF templates are not loadable over MCP).",
-        },
-      },
-      required: ["templateId"],
-    },
-  },
-  {
-    name: "transpile_shader",
-    description: "Transpile a GLSL fragment shader into commercial game engine code: Unity URP ShaderLab/HLSL (.shader), Godot 4 Spatial (.gdshader), or Shadertoy GLSL.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        source: {
-          type: "string",
-          description: "GLSL fragment shader source code to transpile.",
-        },
-        target: {
-          type: "string",
-          enum: ["unity", "godot", "shadertoy"],
-          description: "Target game engine or platform format.",
-        },
-        shaderName: {
-          type: "string",
-          description: "Optional shader name (e.g. 'Custom/PlasmaShield').",
-        },
-        uniforms: {
-          type: "object",
-          description: "Optional dictionary of uniform values with { type, value }.",
-        },
-      },
-      required: ["source", "target"],
-    },
-  },
-]
+}
 
-async function handleToolCall(name, args) {
+async function getMcpTools() {
+  const { ALL_AI_TOOLS } = await loadSchemas()
+  const unified = ALL_AI_TOOLS.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: t.parameters,
+  }))
+  return [...unified, GET_BRIDGE_STATUS_TOOL]
+}
+
+function formatToolResultAsMcp(result) {
+  const content = []
+  const ok = result.status === "success"
+  const lines = [ok ? result.summary : `❌ ${result.error || result.summary}`]
+
+  if (result.data !== undefined && result.data !== null) {
+    if (typeof result.data === "object" && "source" in result.data && typeof result.data.numberedSource === "string") {
+      lines.push(`\n${result.data.numberedSource}`)
+    } else if (typeof result.data === "object" && "code" in result.data && typeof result.data.code === "string") {
+      lines.push(`\n${result.data.code}`)
+    } else {
+      lines.push(`\n${JSON.stringify(result.data, null, 2)}`)
+    }
+  }
+
+  content.push({ type: "text", text: lines.join("\n") })
+
+  if (result.screenshotBase64) {
+    const cleanBase64 = result.screenshotBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, "")
+    content.push({
+      type: "image",
+      data: cleanBase64,
+      mimeType: "image/png",
+    })
+  }
+
+  return {
+    isError: !ok,
+    content,
+  }
+}
+
+async function handleToolCall(name, args = {}) {
+  // 1. Bridge status probe
   if (name === "get_bridge_status") {
     try {
       const status = await getJson("/api/status")
@@ -199,87 +167,12 @@ async function handleToolCall(name, args) {
     }
   }
 
-  if (name === "render_shader") {
-    try {
-      const result = await postJson("/api/agent/execute", {
-        source: args.source,
-        backend: args.backend || "webgpu",
-        uniforms: args.uniforms,
-        captureSnapshot: true,
-      })
-
-      const content = []
-
-      if (result.status === "success") {
-        content.push({
-          type: "text",
-          text: `✅ Shader compiled successfully on ${result.backend.toUpperCase()} in ${result.executionTimeMs}ms. FPS: ${result.perf?.fps || 60}. Active uniforms: ${(result.activeUniforms || []).join(", ") || "None"}.`,
-        })
-
-        if (result.screenshotBase64) {
-          const cleanBase64 = result.screenshotBase64.replace(/^data:image\/[a-z]+;base64,/, "")
-          content.push({
-            type: "image",
-            data: cleanBase64,
-            mimeType: "image/png",
-          })
-        }
-      } else if (result.status === "unverified") {
-        content.push({
-          type: "text",
-          text: "Compile unverified: the browser adapter did not report a compile result in time. Not treated as success.",
-        })
-      } else {
-        const errorLines = (result.errors || []).map((e) =>
-          e.line ? `Line ${e.line}:${e.column || 0}: ${e.message}` : e.message
-        )
-        content.push({
-          type: "text",
-          text: `❌ Compilation failed:\n${errorLines.join("\n")}`,
-        })
-      }
-
-      return {
-        isError: result.status !== "success",
-        content,
-      }
-    } catch (e) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Execution failed: ${e.message}` }],
-      }
-    }
-  }
-
-  if (name === "get_viewport_snapshot") {
-    try {
-      const result = await postJson("/api/agent/capture", {
-        snapshotOptions: { width: args.width, height: args.height },
-      })
-
-      const content = []
-      if (result.screenshotBase64) {
-        const cleanBase64 = result.screenshotBase64.replace(/^data:image\/[a-z]+;base64,/, "")
-        content.push({
-          type: "image",
-          data: cleanBase64,
-          mimeType: "image/png",
-        })
-      } else {
-        content.push({ type: "text", text: "No canvas frame available." })
-      }
-
-      return { content }
-    } catch (e) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Capture failed: ${e.message}` }],
-      }
-    }
-  }
-
+  // 2. Offline-capable template catalog listing (works without browser open)
   if (name === "list_templates") {
-    const summary = TEMPLATES_CATALOG.map((t) => `- **${t.name}** (\`${t.id}\`): ${t.description} [${t.category}, ${t.geometry}]${templateSource(t) ? "" : " (graph-only: open in the UI, not loadable via load_template)"}`).join("\n")
+    const summary = TEMPLATES_CATALOG.map(
+      (t) =>
+        `- **${t.name}** (\`${t.id}\`): ${t.description} [${t.category}, ${t.geometry}]${templateSource(t) ? "" : " (graph-only SDF template)"}`
+    ).join("\n")
     return {
       content: [
         {
@@ -290,86 +183,35 @@ async function handleToolCall(name, args) {
     }
   }
 
-  if (name === "load_template") {
-    const tmpl = TEMPLATES_CATALOG.find((t) => t.id === args.templateId)
-    if (!tmpl) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Template not found: '${args.templateId}'. Call list_templates to see valid IDs.` }],
-      }
-    }
-
-    const source = templateSource(tmpl)
-    if (!source) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Template '${tmpl.id}' is graph-based (SDF node graph) and has no stored shader source. Open it in the Shader Studio UI, or use render_shader with your own source.`,
-          },
-        ],
-      }
-    }
-
-    try {
-      const result = await postJson("/api/agent/execute", {
-        source,
-        backend: tmpl.backend,
-        uniforms: tmpl.uniforms,
-        captureSnapshot: true,
-      })
-
-      const content = []
-      content.push({
-        type: "text",
-        text: `✅ Loaded template "${tmpl.name}" (${tmpl.category}) on ${tmpl.backend.toUpperCase()}. Geometry: ${tmpl.geometry}.`,
-      })
-
-      if (result.screenshotBase64) {
-        const cleanBase64 = result.screenshotBase64.replace(/^data:image\/[a-z]+;base64,/, "")
-        content.push({
-          type: "image",
-          data: cleanBase64,
-          mimeType: "image/png",
-        })
-      }
-
-      return {
-        isError: result.status !== "success",
-        content,
-      }
-    } catch (e) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Failed to load template: ${e.message}` }],
-      }
-    }
-  }
-
+  // 3. Offline-capable shader transpilation (works without browser open)
   if (name === "transpile_shader") {
     try {
-      const { transpileToUnityHLSL, transpileToGodotShader, transpileToShadertoy } = await loadTranspilers()
-      let code = ""
+      const { normalizeUniformsMap, transpileGlslToWgsl } = await loadSchemas()
+      const { transpileToUnityHLSL, transpileToGodotShader, transpileToShadertoy, generateR3FExport } = await loadTranspilers()
       const target = args.target
       const shaderName = args.shaderName || "Custom/GeneratedShader"
-      const uniformValues = args.uniforms || {}
+      const uniformValues = normalizeUniformsMap(args.uniforms)
+      let code = ""
 
       if (target === "unity") {
         code = transpileToUnityHLSL({ shaderName, shaderSource: args.source, uniformValues })
       } else if (target === "godot") {
         code = transpileToGodotShader({ shaderSource: args.source, uniformValues })
       } else if (target === "shadertoy") {
-        code = transpileToShadertoy({ shaderSource: args.source })
+        code = transpileToShadertoy({ shaderSource: args.source, uniformValues })
+      } else if (target === "r3f") {
+        code = generateR3FExport(shaderName, { shaderSource: args.source, uniformValues })
+      } else if (target === "wgsl") {
+        code = transpileGlslToWgsl(args.source, uniformValues)
       } else {
-        throw new Error(`Unsupported target: '${target}'. Choose 'unity', 'godot', or 'shadertoy'.`)
+        throw new Error(`Unsupported target: '${target}'. Choose 'unity', 'godot', 'shadertoy', 'wgsl', or 'r3f'.`)
       }
 
       return {
         content: [
           {
             type: "text",
-            text: `// Transpiled to ${target.toUpperCase()} via Shader Studio\n\n${code}`,
+            text: `// Transpiled to ${String(target).toUpperCase()} via Shader Studio\n\n${code}`,
           },
         ],
       }
@@ -381,9 +223,102 @@ async function handleToolCall(name, args) {
     }
   }
 
-  const err = new Error(`Unknown tool: ${name}`)
-  err.rpcCode = -32602
-  throw err
+  // 4. Backward-compatible legacy aliases
+  if (name === "render_shader") {
+    try {
+      const result = await postJson("/api/agent/execute", {
+        source: args.source,
+        backend: args.backend || "webgpu",
+        uniforms: args.uniforms,
+        captureSnapshot: true,
+      })
+      const content = []
+      if (result.status === "success") {
+        content.push({
+          type: "text",
+          text: `✅ Shader compiled successfully on ${String(result.backend || "webgpu").toUpperCase()} in ${result.executionTimeMs}ms. FPS: ${result.perf?.fps || 60}. Active uniforms: ${(result.activeUniforms || []).join(", ") || "None"}.`,
+        })
+        if (result.screenshotBase64) {
+          const cleanBase64 = result.screenshotBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, "")
+          content.push({ type: "image", data: cleanBase64, mimeType: "image/png" })
+        }
+      } else if (result.status === "unverified") {
+        content.push({
+          type: "text",
+          text: "Compile unverified: the browser adapter did not report a compile result in time. Not treated as success.",
+        })
+      } else {
+        const errorLines = (result.errors || []).map((e) =>
+          e.line ? `Line ${e.line}:${e.column || 0}: ${e.message}` : e.message
+        )
+        content.push({ type: "text", text: `❌ Compilation failed:\n${errorLines.join("\n")}` })
+      }
+      return { isError: result.status !== "success", content }
+    } catch (e) {
+      return { isError: true, content: [{ type: "text", text: `Execution failed: ${e.message}` }] }
+    }
+  }
+
+  if (name === "get_viewport_snapshot") {
+    try {
+      const result = await postJson("/api/agent/capture", {
+        snapshotOptions: { width: args.width, height: args.height },
+      })
+      const content = []
+      if (result.screenshotBase64) {
+        const cleanBase64 = result.screenshotBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, "")
+        content.push({ type: "image", data: cleanBase64, mimeType: "image/png" })
+      } else {
+        content.push({ type: "text", text: "No canvas frame available." })
+      }
+      return { content }
+    } catch (e) {
+      return { isError: true, content: [{ type: "text", text: `Capture failed: ${e.message}` }] }
+    }
+  }
+
+  // 5. All unified tools route through /api/agent/tool
+  const { getToolDefinition, validateToolArgs } = await loadSchemas()
+  const def = getToolDefinition(name)
+  if (!def) {
+    const err = new Error(`Unknown tool: ${name}`)
+    err.rpcCode = -32602
+    throw err
+  }
+
+  if (name === "load_template") {
+    const tmpl = TEMPLATES_CATALOG.find((t) => t.id === args.templateId)
+    if (!tmpl) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Template not found: '${args.templateId}'. Call list_templates to see valid IDs.` }],
+      }
+    }
+  }
+
+  const validation = validateToolArgs(name, args)
+  if (!validation.valid) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: `Invalid arguments for ${name}: ${validation.errors.join("; ")}` }],
+    }
+  }
+
+  try {
+    const result = await postJson("/api/agent/tool", { name, arguments: validation.normalizedArgs || args })
+    if (name === "load_template" && result.status !== "success") {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `❌ Failed to load template '${args.templateId}': ${result.error || result.summary}` }],
+      }
+    }
+    return formatToolResultAsMcp(result)
+  } catch (e) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: `${name} failed: ${e.message}` }],
+    }
+  }
 }
 
 // JSON-RPC 2.0 stdio transport
@@ -399,16 +334,14 @@ rl.on("line", async (line) => {
     const { method, params } = req
 
     if (method === "initialize") {
-      const response = {
-        jsonrpc: "2.0",
+      send({
         id,
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "shader-studio-mcp", version: "1.0.0" },
+          serverInfo: { name: "shader-studio-mcp", version: "1.1.0" },
         },
-      }
-      process.stdout.write(JSON.stringify(response) + "\n")
+      })
       return
     }
 
@@ -416,36 +349,25 @@ rl.on("line", async (line) => {
       return
     }
 
+    if (method === "ping") {
+      send({ id, result: {} })
+      return
+    }
+
     if (method === "tools/list") {
-      const response = {
-        jsonrpc: "2.0",
-        id,
-        result: { tools: TOOLS },
-      }
-      process.stdout.write(JSON.stringify(response) + "\n")
+      const tools = await getMcpTools()
+      send({ id, result: { tools } })
       return
     }
 
     if (method === "tools/call") {
       const toolResult = await handleToolCall(params?.name, params?.arguments || {})
-      const response = {
-        jsonrpc: "2.0",
-        id,
-        result: toolResult,
-      }
-      process.stdout.write(JSON.stringify(response) + "\n")
+      send({ id, result: toolResult })
       return
     }
 
-    // Default response for unhandled methods
     if (id !== undefined) {
-      process.stdout.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` },
-        }) + "\n"
-      )
+      send({ id, error: { code: -32601, message: `Method not found: ${method}` } })
     }
   } catch (err) {
     process.stderr.write(`Error processing line: ${err.message}\n`)
