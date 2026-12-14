@@ -72,7 +72,8 @@ export interface NativeHttpRequest {
   method: string
   headers?: Record<string, string>
   body?: string
-  allowed_local_ports?: number[]
+  /** Desktop only: the Rust proxy reads this provider's key from the OS keychain and adds the auth header. */
+  authProvider?: SecretProvider
 }
 
 export interface NativeHttpResponse {
@@ -502,15 +503,29 @@ export async function setSecretNative(provider: SecretProvider, value: string): 
 }
 
 /**
- * Retrieves a provider API key from the OS keychain (or in-memory fallback outside Tauri).
+ * Reports whether a provider API key is stored. The key itself never comes back to the webview:
+ * on desktop the Rust HTTP proxy adds it (see `keychainKeyMarker`).
  */
-export async function getSecretNative(provider: SecretProvider): Promise<string | null> {
+export async function hasSecretNative(provider: SecretProvider): Promise<boolean> {
   const valid = assertSecretProvider(provider)
   if (isTauri()) {
-    const val = await invokeTauri<string | null>("get_secret_native", { provider: valid })
-    return typeof val === "string" && val.length > 0 ? val : null
+    return (await invokeTauri<boolean>("has_secret_native", { provider: valid })) === true
   }
-  return inMemorySecrets.get(valid) ?? null
+  return inMemorySecrets.has(valid)
+}
+
+const KEYCHAIN_MARKER = /^__keychain:(gemini|anthropic|openai|custom)__$/
+
+/** Stand-in held in JS for a key that lives only in the OS keychain. */
+export function keychainKeyMarker(provider: SecretProvider): string {
+  return `__keychain:${provider}__`
+}
+
+/** Provider named by a keychain marker inside a header value (e.g. "Bearer __keychain:openai__"), or null. */
+export function parseKeychainMarker(value: string): SecretProvider | null {
+  const token = value.replace(/^Bearer\s+/i, "").trim()
+  const m = KEYCHAIN_MARKER.exec(token)
+  return m ? (m[1] as SecretProvider) : null
 }
 
 /**

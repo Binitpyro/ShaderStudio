@@ -17,6 +17,9 @@ pub struct NativeHttpRequest {
     /// could otherwise open any loopback port. Set only from Rust (tests).
     #[serde(skip)]
     pub allowed_local_ports: Option<Vec<u16>>,
+    /// Provider whose keychain API key the proxy adds itself, so the key never enters the webview.
+    #[serde(default, alias = "authProvider")]
+    pub auth_provider: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -274,6 +277,33 @@ pub fn validate_ai_url(
     }
 }
 
+/// Header carrying `provider`'s key. First-party keys are pinned to their vendor's API host, so a
+/// compromised webview cannot have the proxy send a stored key anywhere else. The custom key goes to
+/// whatever (already SSRF-validated) endpoint the user configured.
+pub fn provider_auth_header(
+    provider: &str,
+    url: &reqwest::Url,
+    key: &str,
+) -> Result<(&'static str, String), String> {
+    let pinned_host = match provider {
+        "gemini" => Some("generativelanguage.googleapis.com"),
+        "anthropic" => Some("api.anthropic.com"),
+        "openai" => Some("api.openai.com"),
+        "custom" => None,
+        _ => return Err(format!("Unsupported auth provider: {}", provider)),
+    };
+    if let Some(host) = pinned_host {
+        if url.scheme() != "https" || url.host_str() != Some(host) {
+            return Err(format!("The {} API key may only be sent to https://{}", provider, host));
+        }
+    }
+    Ok(match provider {
+        "gemini" => ("x-goog-api-key", key.to_string()),
+        "anthropic" => ("x-api-key", key.to_string()),
+        _ => ("authorization", format!("Bearer {}", key)),
+    })
+}
+
 fn build_validated_request(
     client: &reqwest::Client,
     request: NativeHttpRequest,
@@ -286,12 +316,31 @@ fn build_validated_request(
         _ => return Err(format!("Unsupported HTTP method: {}", request.method)),
     };
 
+    let auth = match request.auth_provider.as_deref() {
+        Some(provider) => {
+            let key = crate::commands::secrets::get_secret_with(
+                &crate::commands::secrets::OsKeyringBackend,
+                provider,
+            )?
+            .ok_or_else(|| format!("No {} API key is stored. Add it in AI Copilot Settings.", provider))?;
+            Some(provider_auth_header(provider, &validated_url, &key)?)
+        }
+        None => None,
+    };
+
     let mut req_builder = client.request(method, validated_url);
 
     if let Some(headers) = request.headers {
         for (key, value) in headers {
+            // The proxy owns the auth header when it injects the key.
+            if auth.as_ref().map_or(false, |(name, _)| key.eq_ignore_ascii_case(name)) {
+                continue;
+            }
             req_builder = req_builder.header(key, value);
         }
+    }
+    if let Some((name, value)) = auth {
+        req_builder = req_builder.header(name, value);
     }
 
     if let Some(body) = request.body {
@@ -529,6 +578,30 @@ mod tests {
     }
 
     #[test]
+    fn provider_keys_are_pinned_to_their_vendor_host() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert_eq!(
+            provider_auth_header("openai", &u("https://api.openai.com/v1/chat/completions"), "sk").unwrap(),
+            ("authorization", "Bearer sk".to_string())
+        );
+        assert_eq!(
+            provider_auth_header("gemini", &u("https://generativelanguage.googleapis.com/v1beta/x"), "k").unwrap().0,
+            "x-goog-api-key"
+        );
+        assert_eq!(provider_auth_header("anthropic", &u("https://api.anthropic.com/v1/messages"), "k").unwrap().0, "x-api-key");
+        for (p, url) in [
+            ("openai", "https://evil.example.com/v1"),
+            ("openai", "https://api.openai.com.evil.example.com/"),
+            ("anthropic", "https://api.openai.com/v1"),
+            ("gemini", "http://generativelanguage.googleapis.com/"),
+        ] {
+            assert!(provider_auth_header(p, &u(url), "k").is_err(), "{p} key must not go to {url}");
+        }
+        assert!(provider_auth_header("custom", &u("https://my-llm.example.com/v1"), "k").is_ok());
+        assert!(provider_auth_header("ollama", &u("https://api.openai.com/"), "k").is_err());
+    }
+
+    #[test]
     fn ipc_cannot_set_extra_local_ports() {
         let req: NativeHttpRequest = serde_json::from_str(
             r#"{"url":"http://localhost:22/","method":"GET","allowedLocalPorts":[22],"allowed_local_ports":[22]}"#,
@@ -676,6 +749,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![redir_port]),
+                auth_provider: None,
             },
         )
         .await
@@ -705,6 +779,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![port]),
+                auth_provider: None,
             },
         )
         .await
@@ -754,6 +829,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![port]),
+                auth_provider: None,
             },
         )
         .await
@@ -803,6 +879,7 @@ mod tests {
                     headers: None,
                     body: None,
                     allowed_local_ports: None,
+                    auth_provider: None,
                 },
                 ch,
             );
@@ -858,6 +935,7 @@ mod tests {
                 headers: None,
                 body: Some("{\"stream\":true}".to_string()),
                 allowed_local_ports: Some(vec![port]),
+                auth_provider: None,
             },
             ch,
         )
@@ -955,6 +1033,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![port]),
+                auth_provider: None,
             },
             ch,
         )
@@ -1019,6 +1098,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![port]),
+                auth_provider: None,
             },
             ch,
         )
@@ -1059,6 +1139,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![redir_port]),
+                auth_provider: None,
             },
             ch,
         )
@@ -1096,6 +1177,7 @@ mod tests {
                 headers: None,
                 body: None,
                 allowed_local_ports: Some(vec![big_port]),
+                auth_provider: None,
             },
             ch2,
         )

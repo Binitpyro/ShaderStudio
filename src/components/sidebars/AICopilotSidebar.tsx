@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { parseKeychainMarker } from "@/desktop/tauriBridge"
 import { PROVIDER_MODEL_SUGGESTIONS, useAISettingsStore } from "@/core/ai/aiSettingsStore"
 import { useCopilotSessionStore } from "@/stores/copilotSessionStore"
 import { useProjectStore } from "@/stores/projectStore"
@@ -49,6 +50,7 @@ const PROVIDERS: { value: AIProvider; label: string }[] = [
   { value: "custom", label: "Custom OpenAI-compatible endpoint" },
 ]
 
+const KEYCHAIN_SAVED_PLACEHOLDER = "Saved in OS keychain. Type to replace."
 const KEY_PLACEHOLDER = { gemini: "AIzaSy...", anthropic: "sk-ant-...", openai: "sk-..." } as const
 const ENDPOINT_PLACEHOLDER = { ollama: "http://localhost:11434", lmstudio: "http://localhost:1234", custom: "http://localhost:8080/v1" } as const
 const MODEL_PLACEHOLDER: Record<AIProvider, string> = {
@@ -410,8 +412,8 @@ export function AICopilotSidebar() {
                 id="copilot-key"
                 type="password"
                 autoComplete="off"
-                placeholder={KEY_PLACEHOLDER[provider as KeyProvider]}
-                value={ai.apiKeys[provider as KeyProvider] || ""}
+                placeholder={parseKeychainMarker(ai.apiKeys[provider as KeyProvider] || "") ? KEYCHAIN_SAVED_PLACEHOLDER : KEY_PLACEHOLDER[provider as KeyProvider]}
+                value={parseKeychainMarker(ai.apiKeys[provider as KeyProvider] || "") ? "" : ai.apiKeys[provider as KeyProvider] || ""}
                 onChange={(e) => ai.setApiKey(provider as KeyProvider, e.target.value)}
                 className="font-mono"
               />
@@ -486,8 +488,8 @@ export function AICopilotSidebar() {
                     id="copilot-custom-key"
                     type="password"
                     autoComplete="off"
-                    placeholder="Bearer token for authenticated endpoints"
-                    value={ai.apiKeys.custom || ""}
+                    placeholder={parseKeychainMarker(ai.apiKeys.custom || "") ? KEYCHAIN_SAVED_PLACEHOLDER : "Bearer token for authenticated endpoints"}
+                    value={parseKeychainMarker(ai.apiKeys.custom || "") ? "" : ai.apiKeys.custom || ""}
                     onChange={(e) => ai.setApiKey("custom", e.target.value)}
                     className="font-mono"
                   />

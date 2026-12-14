@@ -189,6 +189,21 @@ describe("safeFetch resilience, retries, AbortSignal & Tauri streaming", () => {
     expect((fetchMock.mock.calls[0][1] as RequestInit).signal).toBeInstanceOf(AbortSignal)
   })
 
+  it("swaps a keychain marker for authProvider so the real key is only ever added in Rust", async () => {
+    const invoke = vi.fn(async (_cmd: string, _args: any) => ({ status: 200, status_text: "OK", headers: {}, body: "{}" }))
+    g.window.__TAURI_INTERNALS__ = { invoke }
+
+    await safeFetch("https://api.openai.com/v1/models", {
+      method: "GET",
+      headers: { Authorization: "Bearer __keychain:openai__", "X-Title": "ShaderStudio" },
+    })
+
+    const req = invoke.mock.calls[0][1].request
+    expect(req.authProvider).toBe("openai")
+    expect(Object.keys(req.headers).map((k: string) => k.toLowerCase())).not.toContain("authorization")
+    expect(JSON.stringify(req)).not.toContain("__keychain")
+  })
+
   it("routes streaming requests through http_stream_native and non-streaming through http_fetch_native when in Tauri", async () => {
     const callbacks = new Map<number, (data: unknown) => void>()
     let nextId = 1

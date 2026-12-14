@@ -19,7 +19,7 @@ import {
   pickSaveProjectPath,
   getDefaultProjectPath,
   setSecretNative,
-  getSecretNative,
+  hasSecretNative,
   deleteSecretNative,
   getLaunchFileNative,
   saveExportBinaryNative,
@@ -588,17 +588,17 @@ describe("desktop/tauriBridge", () => {
   describe("OS keychain secrets, launch file, and binary exports", () => {
     it("enforces secret provider allowlist and supports browser fallback + Tauri IPC", async () => {
       await expect(setSecretNative("ollama" as any, "secret")).rejects.toThrow("Unsupported secret provider")
-      await expect(getSecretNative("../gemini" as any)).rejects.toThrow("Unsupported secret provider")
+      await expect(hasSecretNative("../gemini" as any)).rejects.toThrow("Unsupported secret provider")
       await expect(deleteSecretNative("GEMINI" as any)).rejects.toThrow("Unsupported secret provider")
 
-      expect(await getSecretNative("gemini")).toBeNull()
+      expect(await hasSecretNative("gemini")).toBe(false)
       await setSecretNative("gemini", "AIza-mem")
-      expect(await getSecretNative("gemini")).toBe("AIza-mem")
+      expect(await hasSecretNative("gemini")).toBe(true)
       await deleteSecretNative("gemini")
-      expect(await getSecretNative("gemini")).toBeNull()
+      expect(await hasSecretNative("gemini")).toBe(false)
 
       const invoke = vi.fn(async (cmd: string) => {
-        if (cmd === "get_secret_native") return "sk-from-os"
+        if (cmd === "has_secret_native") return true
         if (cmd === "get_launch_file_native") return "C:/Projects/demo.shaderstudio"
         if (cmd === "save_export_binary_native") return "C:/Exports/frame.png"
         return null
@@ -607,8 +607,8 @@ describe("desktop/tauriBridge", () => {
 
       await setSecretNative("openai", "sk-new")
       expect(invoke).toHaveBeenCalledWith("set_secret_native", { provider: "openai", value: "sk-new" })
-      expect(await getSecretNative("openai")).toBe("sk-from-os")
-      expect(invoke).toHaveBeenCalledWith("get_secret_native", { provider: "openai" })
+      expect(await hasSecretNative("openai")).toBe(true)
+      expect(invoke).toHaveBeenCalledWith("has_secret_native", { provider: "openai" })
       await deleteSecretNative("openai")
       expect(invoke).toHaveBeenCalledWith("delete_secret_native", { provider: "openai" })
 

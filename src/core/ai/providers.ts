@@ -8,7 +8,7 @@ import type {
   ModelCapabilities,
 } from "./types"
 import { getBridgeApiHeaders } from "@/bridge/wsBridgeClient"
-import { isTauri, nativeHttpFetch, nativeHttpStreamFetch } from "@/desktop/tauriBridge"
+import { isTauri, nativeHttpFetch, nativeHttpStreamFetch, parseKeychainMarker, type SecretProvider } from "@/desktop/tauriBridge"
 
 const BRIDGE_PROXY_URL = "http://localhost:8642/api/ai/proxy"
 const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"])
@@ -226,11 +226,21 @@ async function executeSingleFetch(
   signal: AbortSignal
 ): Promise<Response> {
   if (isTauri()) {
+    // A keychain marker in an auth header means "Rust, add this provider's key": drop the header
+    // and let the proxy inject the real key, which never enters the webview.
+    const headers: Record<string, string> = {}
+    let authProvider: SecretProvider | undefined
+    for (const [name, value] of Object.entries(headersRecord)) {
+      const marked = parseKeychainMarker(value)
+      if (marked) authProvider = marked
+      else headers[name] = value
+    }
     const nativeReq = {
       url,
       method: fetchInit.method || "GET",
-      headers: headersRecord,
+      headers,
       body: typeof fetchInit.body === "string" ? fetchInit.body : undefined,
+      ...(authProvider ? { authProvider } : {}),
     }
     if (isStreaming) {
       return await nativeHttpStreamFetch(nativeReq, signal)

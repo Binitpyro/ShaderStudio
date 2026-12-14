@@ -86,9 +86,10 @@ pub async fn set_secret_native(provider: String, value: String) -> Result<(), St
         .map_err(|e| e.to_string())?
 }
 
+/// Reports whether a key is stored, never the key itself: the HTTP proxy adds keys on the Rust side.
 #[tauri::command]
-pub async fn get_secret_native(provider: String) -> Result<Option<String>, String> {
-    spawn_blocking(move || get_secret_with(&OsKeyringBackend, &provider))
+pub async fn has_secret_native(provider: String) -> Result<bool, String> {
+    spawn_blocking(move || get_secret_with(&OsKeyringBackend, &provider).map(|v| v.map_or(false, |s| !s.is_empty())))
         .await
         .map_err(|e| e.to_string())?
 }

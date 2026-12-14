@@ -2,8 +2,10 @@ import { create } from "zustand"
 import { persist } from "zustand/middleware"
 import {
   deleteSecretNative,
-  getSecretNative,
+  hasSecretNative,
   isTauri,
+  keychainKeyMarker,
+  parseKeychainMarker,
   setSecretNative,
   type SecretProvider,
 } from "@/desktop/tauriBridge"
@@ -25,7 +27,8 @@ const dirtyProviders = new Set<SecretProvider>()
 let pendingKeychainMigrations: Array<[SecretProvider, string]> = []
 
 /**
- * Hydrates cloud/custom API keys from the OS keychain into memory when running under Tauri.
+ * Under Tauri, marks which providers have a key in the OS keychain. The store holds only a marker
+ * (`keychainKeyMarker`), never the key: the Rust HTTP proxy adds it to requests.
  * Never persists secrets back into `localStorage`.
  */
 export async function hydrateAISecretsFromKeychain(): Promise<void> {
@@ -44,8 +47,8 @@ export async function hydrateAISecretsFromKeychain(): Promise<void> {
   const entries = await Promise.all(
     KEYCHAIN_PROVIDERS.map(async (provider) => {
       try {
-        const value = await getSecretNative(provider)
-        return [provider, value] as const
+        const stored = await hasSecretNative(provider)
+        return [provider, stored ? keychainKeyMarker(provider) : null] as const
       } catch {
         return [provider, null] as const
       }
@@ -119,6 +122,7 @@ export const useAISettingsStore = create<AISettingsState>()(
       setActiveProvider: (provider) => set({ activeProvider: provider }),
 
       setApiKey: (provider, key) => {
+        if (parseKeychainMarker(key)) return // a marker is not a key; never write it to the keychain
         dirtyProviders.add(provider)
         set((state) => ({
           apiKeys: { ...state.apiKeys, [provider]: key },

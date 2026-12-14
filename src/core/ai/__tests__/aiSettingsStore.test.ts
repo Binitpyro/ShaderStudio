@@ -62,8 +62,8 @@ describe("AI Settings Store", () => {
         else keychain.delete(args.provider)
         return undefined
       }
-      if (cmd === "get_secret_native") {
-        return keychain.get(args.provider) ?? null
+      if (cmd === "has_secret_native") {
+        return keychain.has(args.provider)
       }
       if (cmd === "delete_secret_native") {
         keychain.delete(args.provider)
@@ -88,7 +88,10 @@ describe("AI Settings Store", () => {
     expect(JSON.parse(raw).state?.apiKeys).toBeUndefined()
 
     await hydrateAISecretsFromKeychain()
-    expect(useAISettingsStore.getState().apiKeys.anthropic).toBe("sk-ant-from-keychain")
+    // Only a marker reaches JS; the Rust proxy adds the real key to requests.
+    expect(useAISettingsStore.getState().apiKeys.anthropic).toBe("__keychain:anthropic__")
+    expect(JSON.stringify(useAISettingsStore.getState())).not.toContain("sk-ant-from-keychain")
+    expect(invoke).not.toHaveBeenCalledWith("get_secret_native", expect.anything())
 
     store.setApiKey("gemini", "")
     await new Promise((r) => setTimeout(r, 10))

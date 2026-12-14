@@ -6,7 +6,7 @@ use commands::fs_dialog::{
     save_export_binary_native, save_project_native, validate_project_path, PickedPaths,
 };
 use commands::http::{http_abort_native, http_fetch_native, http_stream_native, ActiveHttpStreams};
-use commands::secrets::{delete_secret_native, get_secret_native, set_secret_native};
+use commands::secrets::{delete_secret_native, has_secret_native, set_secret_native};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -239,7 +239,7 @@ pub fn run() {
             http_stream_native,
             http_abort_native,
             set_secret_native,
-            get_secret_native,
+            has_secret_native,
             delete_secret_native,
             launch_commands::get_launch_file_native
         ]);
