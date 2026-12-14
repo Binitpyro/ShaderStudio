@@ -90,6 +90,8 @@ export function isSafePath(targetPath, rootDir) {
   const resolvedRoot = resolve(rootDir)
   // Treat "\" as a separator on every OS: POSIX resolve() leaves "..\x" as one segment, which would
   // pass the prefix check here yet escape the root once the path reaches Windows.
+  // Likewise POSIX reads "C:\x" as a relative name, so drive-letter paths are refused outright there.
+  if (process.platform !== "win32" && /^[a-zA-Z]:/.test(targetPath)) return false
   const resolvedTarget = resolve(resolvedRoot, targetPath.replace(/\\/g, "/"))
   const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep
 
