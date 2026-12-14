@@ -1,3 +1,8 @@
+import type { Node, Edge } from "@xyflow/react"
+import type { RenderSettings } from "@/adapters/types"
+import type { BackendType, EditorTab, EnvironmentSettings, UniformValue } from "@/stores/projectStore"
+import type { GraphNodeData } from "@/core/graphCompiler"
+
 export type AIProvider = "gemini" | "anthropic" | "openai" | "ollama" | "lmstudio" | "custom"
 
 export interface AISettings {
@@ -28,10 +33,103 @@ export interface AISettings {
   systemPromptPreset?: string
 }
 
+export interface AIToolPropertySchema {
+  type: "string" | "number" | "integer" | "boolean" | "array" | "object"
+  description?: string
+  enum?: string[]
+  items?: AIToolPropertySchema
+  properties?: Record<string, AIToolPropertySchema>
+  required?: string[]
+  default?: unknown
+  additionalProperties?: boolean | AIToolPropertySchema
+}
+
+export type AIToolCategory = "read" | "reversible_write" | "destructive"
+
+export interface AIToolDefinition {
+  name: string
+  description: string
+  category: AIToolCategory
+  parameters: {
+    type: "object"
+    properties: Record<string, AIToolPropertySchema>
+    required?: string[]
+    additionalProperties?: boolean
+  }
+}
+
+export interface AIToolCall {
+  id: string
+  name: string
+  arguments: Record<string, unknown>
+  providerMeta?: Record<string, unknown>
+}
+
+export interface AIToolExecutionResult {
+  toolCallId: string
+  name: string
+  status: "success" | "error" | "denied" | "reverted"
+  summary: string
+  data?: unknown
+  error?: string
+  screenshotBase64?: string | null
+  checkpointId?: string
+  durationMs?: number
+}
+
+export interface ModelCapabilities {
+  supportsTools: boolean
+  supportsVision: boolean
+  supportsReasoningEffort?: boolean
+  disallowsTemperature?: boolean
+  contextWindowHint: number
+}
+
+export interface WorkspaceCheckpoint {
+  id: string
+  createdAt: number
+  label: string
+  activeBackend: BackendType
+  activeEditorTab: EditorTab
+  shaderSource: string
+  wgslSource?: string
+  glslSource?: string
+  vertexShaderSource: string
+  computeShaderSource: string
+  uniformValues: Record<string, UniformValue>
+  graphNodes: Node<GraphNodeData>[]
+  graphEdges: Edge[]
+  environmentSettings: EnvironmentSettings
+  renderSettings: RenderSettings
+}
+
+export interface PendingToolApproval {
+  id: string
+  toolCall: AIToolCall
+  reason: string
+  affectedTargets: string[]
+}
+
+export interface AIConversationTurn {
+  id: string
+  role: "user" | "assistant"
+  content: string
+  timestamp: number
+  imageBase64?: string | null
+  toolCalls?: AIToolCall[]
+  toolResults?: AIToolExecutionResult[]
+  checkpointId?: string
+  status?: "pending" | "running" | "streaming" | "complete" | "success" | "error" | "aborted" | "pending_approval"
+}
+
 export interface ChatMessage {
-  role: "system" | "user" | "assistant"
+  role: "system" | "user" | "assistant" | "tool"
   content: string
   imageBase64?: string | null
+  toolCalls?: AIToolCall[]
+  toolCallId?: string
+  toolName?: string
+  providerMeta?: Record<string, unknown>
 }
 
 export interface IterationStep {
@@ -46,6 +144,18 @@ export interface IterationStep {
   durationMs?: number
 }
 
+export interface ActivityLogEntry {
+  id: string
+  timestamp: number
+  type: "system" | "prompt" | "llm_stream" | "response" | "compile" | "autofix" | "critique" | "error" | "info"
+  title: string
+  details?: string
+  codeSnippet?: string
+  screenshotBase64?: string | null
+  errorMessages?: string[]
+  durationMs?: number
+}
+
 export interface GenerationSession {
   id: string
   userPrompt: string
@@ -57,6 +167,13 @@ export interface GenerationSession {
   finalShaderCode?: string
   finalScreenshotBase64?: string | null
   steps: IterationStep[]
+  transcript: ActivityLogEntry[]
+  streamingContent?: string
   status: "idle" | "running" | "success" | "error"
   errorMessage?: string
+  turns?: AIConversationTurn[]
+  checkpoints?: WorkspaceCheckpoint[]
+  pendingApproval?: PendingToolApproval | null
+  aborted?: boolean
+  toolResults?: AIToolExecutionResult[]
 }
