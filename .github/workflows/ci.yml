@@ -124,14 +124,3 @@ jobs:
         run: npx tauri build
         env:
           CI: true
-
-      - name: Package release assets with tauri-action on tags
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "ShaderStudio ${GITHUB_REF_NAME}"
-          releaseDraft: true
-          prerelease: false

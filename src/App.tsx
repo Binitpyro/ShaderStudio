@@ -7,6 +7,7 @@ import { isTauri } from "@/desktop/tauriBridge"
 import { Toolbar } from "@/components/Toolbar"
 import { WorkspaceLayout } from "@/components/layout/WorkspaceLayout"
 import { ErrorBoundary } from "@/components/common/ErrorBoundary"
+import { RecoveryPrompt } from "@/components/RecoveryPrompt"
 import { StartupModal, STARTUP_STORAGE_KEY } from "@/components/StartupModal"
 
 const ExportModal = lazy(() => import("@/components/ExportModal").then((m) => ({ default: m.ExportModal })))
@@ -32,6 +33,8 @@ export function syncParsedUniforms(source: string, backend: BackendType) {
 function App() {
   const [isExportOpen, setIsExportOpen] = useState(false)
   const [isStartupOpen, setIsStartupOpen] = useState(() => {
+    // Never over a share link: the shared project is what they came for.
+    if (window.location.hash.startsWith("#s=")) return false
     try {
       return localStorage.getItem(STARTUP_STORAGE_KEY) !== "true"
     } catch {
@@ -57,6 +60,18 @@ function App() {
     if (!state.shaderSource && state._graphNodes.length === 0) {
       state.loadStarterScene()
     }
+  }, [])
+
+  // Opened from a share link (#s=...): load the shared project, then drop the fragment so a reload doesn't redo it.
+  useEffect(() => {
+    if (!window.location.hash.startsWith("#s=")) return
+    import("@/core/shareLink").then(async ({ readShareHash }) => {
+      const result = await readShareHash(window.location.hash)
+      window.history.replaceState(null, "", window.location.pathname + window.location.search)
+      if (!result) return
+      if (result.ok) useProjectStore.getState().loadProjectData(result.data)
+      else window.alert(result.error)
+    })
   }, [])
 
   // Listen for custom trigger to open startup modal from menus / sidebars
@@ -153,6 +168,8 @@ function App() {
       >
         {isStartupOpen && <StartupModal isOpen onClose={() => setIsStartupOpen(false)} />}
       </ErrorBoundary>
+      {/* Last, so a crash-recovery offer sits above the startup dialog. */}
+      <RecoveryPrompt />
     </div>
   )
 }

@@ -23,11 +23,11 @@ export const ENVIRONMENT_PRESET_TILES: Array<{ id: EnvironmentPreset; label: str
 ]
 
 export const QUICK_SKYMAPS = [
-  { name: "Daylight", src: "/environments/daylight.jpg" },
-  { name: "Sunset", src: "/environments/sunset.jpg" },
-  { name: "Night", src: "/environments/night.jpg" },
-  { name: "Studio", src: "/environments/studio.jpg" },
-  { name: "Cyberpunk", src: "/environments/cyberpunk.jpg" },
+  { name: "Daylight", src: `${import.meta.env.BASE_URL}environments/daylight.jpg` },
+  { name: "Sunset", src: `${import.meta.env.BASE_URL}environments/sunset.jpg` },
+  { name: "Night", src: `${import.meta.env.BASE_URL}environments/night.jpg` },
+  { name: "Studio", src: `${import.meta.env.BASE_URL}environments/studio.jpg` },
+  { name: "Cyberpunk", src: `${import.meta.env.BASE_URL}environments/cyberpunk.jpg` },
 ]
 
 export const CLOUDY_SKYMAPS = Array.from({ length: 25 }, (_, i) => {
@@ -35,7 +35,7 @@ export const CLOUDY_SKYMAPS = Array.from({ length: 25 }, (_, i) => {
   return {
     id: `cloudy_${num}`,
     name: `Cloudy Sky ${i + 1}`,
-    src: `/environments/cloudy/cloudy_${num}.jpg`,
+    src: `${import.meta.env.BASE_URL}environments/cloudy/cloudy_${num}.jpg`,
   }
 })
 
