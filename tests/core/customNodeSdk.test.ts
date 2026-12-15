@@ -162,6 +162,28 @@ describe("R1b: Custom Node SDK & Hybrid Registry", () => {
       expect(resNull.errors.some((e) => e.includes("Parameter at index 3 must have a non-empty string 'name'"))).toBe(true)
       expect(resNull.errors.some((e) => e.includes("Parameter at index 4 must have a valid 'type'"))).toBe(true)
     })
+
+    it("rejects invalid identifiers and unsafe script constructs in shader snippets", () => {
+      const badParam = validateCustomNodeManifest({
+        id: "valid_node",
+        name: "Valid",
+        inputs: [],
+        outputs: [],
+        parameters: [{ name: "bad name;", type: "float" }],
+        glsl: "void main() {}",
+      })
+      expect(badParam.valid).toBe(false)
+
+      const unsafeGlsl = validateCustomNodeManifest({
+        id: "xss-node",
+        name: "Unsafe",
+        inputs: [],
+        outputs: [],
+        parameters: [],
+        glsl: "/* <script>alert(1)</script> */ void main() {}",
+      })
+      expect(unsafeGlsl.valid).toBe(false)
+    })
   })
 
   describe("CustomNodeRegistry Management & Palette Generation", () => {
@@ -242,6 +264,9 @@ describe("R1b: Custom Node SDK & Hybrid Registry", () => {
       expect(discovered.length).toBe(1)
       expect(discovered[0].id).toBe("bloom-filter")
       expect(registry.has("bloom-filter")).toBe(true)
+      expect(registry.has("bloom")).toBe(true)
+      expect(registry.getAll()).toHaveLength(1)
+      expect(registry.getPaletteItems()).toHaveLength(1)
       expect(registry.has("broken")).toBe(false)
     })
 
@@ -258,6 +283,8 @@ describe("R1b: Custom Node SDK & Hybrid Registry", () => {
       expect(vignette?.name).toBe("Cinematic Vignette")
       expect(vignette?.parameters.some((p) => p.name === "radius")).toBe(true)
       expect(vignette?.parameters.some((p) => p.name === "softness")).toBe(true)
+      const ids = customNodeRegistry.getAll().map((m) => m.id)
+      expect(new Set(ids).size).toBe(ids.length)
     })
   })
 

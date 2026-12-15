@@ -7,7 +7,7 @@ import {
   type EnvironmentPreset,
 } from "../environmentGenerator"
 
-describe("In-Memory Procedural HDR Environment Generator", () => {
+describe("Environment Presets and Direction Utilities", () => {
   it("maps equirectangular UVs to normalized 3D spherical direction vectors", () => {
     // Top pole (zenith) v = 0 -> [0, 1, 0]
     const top = uvToDirection(0.5, 0.0)
@@ -32,8 +32,9 @@ describe("In-Memory Procedural HDR Environment Generator", () => {
     expect(len).toBeCloseTo(1.0, 5)
   })
 
-  it("evaluates non-negative HDR radiance for all 5 presets across various directions", () => {
+  it("evaluates non-negative HDR radiance across various directions", () => {
     const presets: EnvironmentPreset[] = [
+      "atmosphere",
       "studio_warm",
       "cyberpunk_neon",
       "sunset",
@@ -63,14 +64,13 @@ describe("In-Memory Procedural HDR Environment Generator", () => {
     }
   })
 
-  it("produces valid RGBA byte buffers with proper dimensions and alpha 255", () => {
+  it("produces valid RGBA byte buffers with proper dimensions and alpha 255, and respects timeOfDay", () => {
     const width = 64
     const height = 32
     const rgba = generateEnvironmentRGBA("studio_warm", width, height)
 
     expect(rgba.length).toBe(width * height * 4)
 
-    // Verify all alpha channels are 255 and color values are within [0, 255]
     for (let i = 0; i < rgba.length; i += 4) {
       expect(rgba[i]).toBeGreaterThanOrEqual(0)
       expect(rgba[i]).toBeLessThanOrEqual(255)
@@ -80,10 +80,16 @@ describe("In-Memory Procedural HDR Environment Generator", () => {
       expect(rgba[i + 2]).toBeLessThanOrEqual(255)
       expect(rgba[i + 3]).toBe(255)
     }
+
+    const noon = generateEnvironmentRGBA("atmosphere", 16, 8, 12.0)
+    const midnight = generateEnvironmentRGBA("atmosphere", 16, 8, 0.0)
+    const sunset = generateEnvironmentRGBA("atmosphere", 16, 8, 18.0)
+    expect(Array.from(noon)).not.toEqual(Array.from(midnight))
+    expect(Array.from(noon)).not.toEqual(Array.from(sunset))
   })
 
-  it("contains complete metadata definitions for all standard presets", () => {
-    expect(ENVIRONMENT_PRESETS.length).toBe(7)
+  it("contains complete metadata definitions with asset imageSrc for all presets", () => {
+    expect(ENVIRONMENT_PRESETS.length).toBe(8)
     const ids = ENVIRONMENT_PRESETS.map((p) => p.id)
     expect(ids).toContain("studio_warm")
     expect(ids).toContain("cyberpunk_neon")
@@ -92,11 +98,14 @@ describe("In-Memory Procedural HDR Environment Generator", () => {
     expect(ids).toContain("clean_neutral")
     expect(ids).toContain("daylight")
     expect(ids).toContain("atmosphere")
+    expect(ids).toContain("custom")
 
     for (const p of ENVIRONMENT_PRESETS) {
       expect(p.name.length).toBeGreaterThan(0)
       expect(p.description.length).toBeGreaterThan(0)
       expect(p.keyColor.startsWith("#")).toBe(true)
+      expect(p.imageSrc).toBeDefined()
+      expect(p.imageSrc?.startsWith("/environments/")).toBe(true)
     }
   })
 })

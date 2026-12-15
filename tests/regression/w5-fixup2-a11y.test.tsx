@@ -6,6 +6,8 @@ import { useState } from "react"
 import { ReactFlowProvider } from "@xyflow/react"
 import { VideoLoopRecorderModal } from "@/components/VideoLoopRecorderModal"
 import { ExportModal } from "@/components/ExportModal"
+import { NodePaletteModal } from "@/components/NodePaletteModal"
+import { StartupModal } from "@/components/StartupModal"
 import { TemplatesSidebar } from "@/components/sidebars/TemplatesSidebar"
 import { CommentNode } from "@/components/nodes/CommentNode"
 import { FrameNode } from "@/components/nodes/FrameNode"
@@ -59,6 +61,90 @@ it("Escape closes and focus returns to the opener", () => {
   fireEvent.keyDown(document, { key: "Escape" })
   expect(screen.queryByRole("dialog")).toBeNull()
   expect(document.activeElement).toBe(opener)
+})
+
+it("NodePaletteModal traps Tab focus, closes once on Escape, and restores focus to opener", () => {
+  const onCloseSpy = vi.fn()
+  function PaletteHost() {
+    const [open, setOpen] = useState(false)
+    return (
+      <>
+        <button onClick={() => setOpen(true)}>open-palette</button>
+        <NodePaletteModal
+          isOpen={open}
+          onClose={() => {
+            onCloseSpy()
+            setOpen(false)
+          }}
+          onSelectNode={() => {}}
+        />
+      </>
+    )
+  }
+  render(<PaletteHost />)
+  const opener = screen.getByText("open-palette")
+  opener.focus()
+  fireEvent.click(opener)
+
+  const dialog = screen.getByRole("dialog", { name: "Add node" })
+  const input = screen.getByRole("combobox", { name: "Search nodes" })
+  expect(document.activeElement).toBe(input)
+
+  const focusables = dialog.querySelectorAll<HTMLElement>("button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])")
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  last.focus()
+  fireEvent.keyDown(document, { key: "Tab" })
+  expect(document.activeElement).toBe(first)
+  fireEvent.keyDown(document, { key: "Tab", shiftKey: true })
+  expect(document.activeElement).toBe(last)
+
+  fireEvent.keyDown(input, { key: "Escape" })
+  expect(onCloseSpy).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(document.activeElement).toBe(opener)
+})
+
+it("StartupModal traps Tab focus, restores focus on Escape, and clears pending template timer on unmount", () => {
+  vi.useFakeTimers()
+  function StartupHost() {
+    const [open, setOpen] = useState(false)
+    return (
+      <>
+        <button onClick={() => setOpen(true)}>open-startup</button>
+        <StartupModal isOpen={open} onClose={() => setOpen(false)} />
+      </>
+    )
+  }
+  const { unmount } = render(<StartupHost />)
+  const opener = screen.getByText("open-startup")
+  opener.focus()
+  fireEvent.click(opener)
+
+  const dialog = screen.getByRole("dialog")
+  expect(dialog.contains(document.activeElement)).toBe(true)
+
+  const focusables = dialog.querySelectorAll<HTMLElement>("button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])")
+  const last = focusables[focusables.length - 1]
+  last.focus()
+  fireEvent.keyDown(document, { key: "Tab" })
+  expect(document.activeElement).toBe(focusables[0])
+  fireEvent.keyDown(document, { key: "Tab", shiftKey: true })
+  expect(document.activeElement).toBe(last)
+
+  fireEvent.keyDown(document, { key: "Escape" })
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(document.activeElement).toBe(opener)
+
+  // Reopen, switch to templates, start apply timer, then unmount before it fires
+  fireEvent.click(opener)
+  fireEvent.click(screen.getByText("Browse Templates"))
+  const clearSpy = vi.spyOn(globalThis, "clearTimeout")
+  fireEvent.click(screen.getAllByRole("button", { name: "Use Template" })[0])
+  unmount()
+  expect(clearSpy).toHaveBeenCalled()
+  act(() => void vi.runAllTimers())
+  clearSpy.mockRestore()
 })
 
 describe("TemplatesSidebar", () => {

@@ -36,12 +36,20 @@ fn vertex_main(@location(0) position: vec3<f32>) -> VO {
 
 @fragment
 fn fragment_main(in: VO) -> GOut {
-  var n = normalize(cross(dpdx(in.wp), dpdy(in.wp)));
+  let rawN = cross(dpdx(in.wp), dpdy(in.wp));
+  let nLenSq = dot(rawN, rawN);
+  var n = select(vec3<f32>(0.0, 1.0, 0.0), rawN * inverseSqrt(nLenSq), nLenSq > 1.0e-12);
   if (dot(n, g.eye.xyz - in.wp) < 0.0) { n = -n; }
+  var motion = vec2<f32>(0.0, 0.0);
+  if (abs(in.cur.w) > 1.0e-5 && abs(in.prev.w) > 1.0e-5) {
+    let curNdc = in.cur.xy / in.cur.w;
+    let prevNdc = in.prev.xy / in.prev.w;
+    motion = vec2<f32>((curNdc.x - prevNdc.x) * 0.5, (prevNdc.y - curNdc.y) * 0.5);
+  }
   var o: GOut;
   o.albedo = vec4<f32>(g.albedo.rgb, 1.0);
   o.normal = vec4<f32>(n * 0.5 + 0.5, 1.0);
   o.material = g.material.xy;
-  o.motion = (in.cur.xy / in.cur.w - in.prev.xy / in.prev.w) * 0.5;
+  o.motion = motion;
   return o;
 }

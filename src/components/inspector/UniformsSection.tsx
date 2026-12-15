@@ -348,7 +348,7 @@ export function UniformsSection() {
   const [query, setQuery] = useState("")
 
   const combined = useMemo(() => {
-    const list: ParsedUniform[] = parsedUniforms.length > 0 ? [...parsedUniforms] : [{ name: "u_color", type: "vec3f", kind: "color" }]
+    const list: ParsedUniform[] = [...parsedUniforms]
     for (const u of graphUniforms) {
       if (list.some((x) => x.name === u.name)) continue
       list.push({ name: u.name, type: GRAPH_TYPE[u.type] ?? "f32", kind: u.type === "color" ? "color" : "scalar" })
@@ -395,7 +395,9 @@ export function UniformsSection() {
       ) : null}
 
       {filtered.length === 0 ? (
-        <div className="rounded-md border border-dashed border-line py-6 text-center text-xs text-fg-subtle">No uniforms matching &quot;{query}&quot;</div>
+        <div className="rounded-md border border-dashed border-line py-6 text-center text-xs text-fg-subtle">
+          {query.trim() ? <>No uniforms matching &quot;{query}&quot;</> : "No uniforms declared in this shader."}
+        </div>
       ) : (
         <div className="flex flex-col gap-3">
           {filtered.map((u) => (

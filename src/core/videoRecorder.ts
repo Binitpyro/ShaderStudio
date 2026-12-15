@@ -1,9 +1,18 @@
+import { renderCoordinator } from "./renderCoordinator"
+import { isTauri, saveExportBinaryNative } from "../desktop/tauriBridge"
+
 export interface RecordOptions {
   canvas: HTMLCanvasElement
   durationSeconds?: number
   fps?: number
   bitrateMbps?: number
   mimeType?: string
+  /** When true, steps renderCoordinator.seek frame-by-frame instead of relying on real-time wall-clock timing */
+  deterministic?: boolean
+  /** Optional custom seek callback (defaults to renderCoordinator.seek when deterministic is true) */
+  seek?: (timeSeconds: number) => void | Promise<void>
+  /** Starting shader timestamp in seconds for deterministic capture (default 0) */
+  startTimeSeconds?: number
   onProgress?: (progress: { elapsedSeconds: number; targetSeconds: number; percent: number }) => void
 }
 
@@ -92,7 +101,13 @@ class VideoLoopRecorderService {
       this.isRecording = true
 
       try {
-        const stream = options.canvas.captureStream(fps)
+        const useManualFrameRequest = Boolean(options.deterministic)
+        const rawStream = options.canvas.captureStream(useManualFrameRequest ? 0 : fps)
+        const videoTrack = typeof rawStream.getVideoTracks === "function" ? rawStream.getVideoTracks()[0] : undefined
+        const canRequestFrame = typeof (videoTrack as { requestFrame?: unknown } | undefined)?.requestFrame === "function"
+        const stream = useManualFrameRequest && !canRequestFrame
+          ? options.canvas.captureStream(fps)
+          : rawStream
         this.currentStream = stream
 
         const recorder = new MediaRecorder(stream, {
@@ -132,7 +147,52 @@ class VideoLoopRecorderService {
         // Request chunks every 100ms
         recorder.start(100)
 
-        // Progress polling loop
+        if (options.deterministic) {
+          const totalFrames = Math.max(1, Math.round(durationSeconds * fps))
+          const startTime = options.startTimeSeconds ?? 0
+          const seekFn = options.seek ?? ((t: number) => renderCoordinator.seek(t))
+          const frameTrack = (typeof stream.getVideoTracks === "function" ? stream.getVideoTracks()[0] : undefined) as
+            | (MediaStreamTrack & { requestFrame?: () => void })
+            | undefined
+          const stepDelayMs = Math.max(0, Math.min(16, Math.floor(1000 / Math.max(1, fps))))
+
+          const runDeterministic = async () => {
+            try {
+              for (let frame = 0; frame < totalFrames; frame++) {
+                if (!this.isRecording) break
+                const frameTime = startTime + frame / fps
+                await seekFn(frameTime)
+                if (frameTrack && typeof frameTrack.requestFrame === "function") {
+                  frameTrack.requestFrame()
+                }
+                if (options.onProgress) {
+                  const elapsed = Math.min(durationSeconds, ((frame + 1) / totalFrames) * durationSeconds)
+                  options.onProgress({
+                    elapsedSeconds: Math.round(elapsed * 10) / 10,
+                    targetSeconds: durationSeconds,
+                    percent: Math.min(100, Math.round(((frame + 1) / totalFrames) * 100)),
+                  })
+                }
+                if (frame + 1 < totalFrames && this.isRecording) {
+                  await new Promise<void>((r) => {
+                    this.timerId = setTimeout(r, stepDelayMs) as unknown as number
+                  })
+                  this.timerId = null
+                }
+              }
+              if (this.isRecording) {
+                this.stopRecording()
+              }
+            } catch (stepErr) {
+              this.cleanup()
+              reject(stepErr)
+            }
+          }
+          void runDeterministic()
+          return
+        }
+
+        // Progress polling loop (real-time mode)
         const checkProgress = () => {
           if (!this.isRecording) return
           const now = performance.now()
@@ -168,6 +228,7 @@ class VideoLoopRecorderService {
 
     if (this.timerId !== null) {
       cancelFrame(this.timerId)
+      clearTimeout(this.timerId)
       this.timerId = null
     }
 
@@ -188,12 +249,23 @@ class VideoLoopRecorderService {
     this.isRecording = false
     if (this.timerId !== null) {
       cancelFrame(this.timerId)
+      clearTimeout(this.timerId)
       this.timerId = null
     }
     if (this.currentStream) {
       this.currentStream.getTracks().forEach((track) => track.stop())
       this.currentStream = null
     }
+    this.mediaRecorder = null
+  }
+
+  public async saveVideo(blob: Blob, filename = "ShaderStudio_Loop_60fps.webm"): Promise<string | null> {
+    if (isTauri()) {
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      return saveExportBinaryNative(filename, bytes)
+    }
+    this.downloadVideo(blob, filename)
+    return filename
   }
 
   public downloadVideo(blob: Blob, filename = "ShaderStudio_Loop_60fps.webm") {
@@ -201,10 +273,15 @@ class VideoLoopRecorderService {
     const a = document.createElement("a")
     a.href = url
     a.download = filename
+    a.style.display = "none"
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    setTimeout(() => {
+      if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(url)
+      }
+    }, 1000)
   }
 
   public revokeLastUrl() {

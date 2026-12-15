@@ -2250,10 +2250,20 @@ describe("Tier 1: Post-Processing Chain & Ping-Pong", () => {
 
   // Feature 26: PostProcessNode Configuration
   describe("Feature 26: PostProcessNode UI & Configuration", () => {
-    it("builds postprocess chain with vignette pass from render steps", () => {
+    it("preserves passthrough pass type without mapping to vignette", () => {
       const chain = buildPostProcessChain([
         { type: "mesh", geometry: "cube" },
         { type: "postprocess", pass: "passthrough" },
+      ])
+      expect(chain).toHaveLength(1)
+      expect(chain[0].type).toBe("passthrough")
+      expect(chain[0].uniforms).toEqual({})
+    })
+
+    it("builds postprocess chain with vignette pass and default uniforms when requested", () => {
+      const chain = buildPostProcessChain([
+        { type: "mesh", geometry: "cube" },
+        { type: "postprocess", pass: "vignette" },
       ])
       expect(chain).toHaveLength(1)
       expect(chain[0].type).toBe("vignette")
@@ -2272,9 +2282,10 @@ describe("Tier 1: Post-Processing Chain & Ping-Pong", () => {
     it("builds multiple passes when multiple postprocess steps exist", () => {
       const chain = buildPostProcessChain([
         { type: "postprocess", pass: "passthrough" },
-        { type: "postprocess", pass: "passthrough" },
+        { type: "postprocess", pass: "vignette" },
       ])
       expect(chain).toHaveLength(2)
+      expect(chain.map((p) => p.type)).toEqual(["passthrough", "vignette"])
     })
 
     it("supports setting custom uniform parameters on pass", () => {
@@ -2290,8 +2301,9 @@ describe("Tier 1: Post-Processing Chain & Ping-Pong", () => {
       const chain = buildPostProcessChain([
         { type: "mesh", geometry: "cube" },
         { type: "postprocess", pass: "passthrough" },
+        { type: "postprocess", pass: "vignette" },
       ])
-      expect(chain[0].type).toBe("vignette")
+      expect(chain.map((p) => p.type)).toEqual(["passthrough", "vignette"])
     })
   })
 

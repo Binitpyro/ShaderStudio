@@ -5,7 +5,10 @@ import "../setup/rtl"
  * requests renderToTarget for it. The adapter is a fake: what is asserted is WHAT is requested and HOW OFTEN.
  */
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest"
+import { readFileSync } from "fs"
+import { resolve } from "path"
 import React from "react"
+import * as wasm from "@/wasm/pkg/shaderstudio_wasm"
 import { render, screen, act, fireEvent } from "@testing-library/react"
 import type { Node, Edge } from "@xyflow/react"
 
@@ -455,6 +458,63 @@ describe("NodePreviewViewport (real GPU preview)", () => {
     expect(screen.getByText("Annotation node — no isolated shader output.")).toBeTruthy()
     expect(h.adapter.renderToTarget).not.toHaveBeenCalled()
     expect(hooks.size).toBe(0)
+  })
+})
+
+describe("compileNodePreview shader_* & GLSL/WGSL fixes", () => {
+  it("isolates ONLY the target shader_* node + ancestors when Output/Material nodes exist and validates WGSL via Naga", () => {
+    wasm.initSync({ module: readFileSync(resolve(process.cwd(), "src/wasm/pkg/shaderstudio_wasm_bg.wasm")) })
+
+    const nodes: N[] = [
+      node("tc", { type: "shader_tex_coord" }),
+      node("nz", { type: "shader_noise", noiseType: "simplex", scale: 5, detail: 2, roughness: 0.5, distortion: 0 }),
+      node("col", { type: "shader_color", color: [1, 0, 0, 1] }),
+      node("mat", { type: "material", shaderPath: "default.wgsl" }),
+      node("out", { type: "output" }),
+    ]
+    const edges: Edge[] = [
+      { id: "e1", source: "tc", target: "nz", sourceHandle: "uv", targetHandle: "vector" },
+      { id: "e2", source: "nz", target: "mat", sourceHandle: "color", targetHandle: "surface" },
+      { id: "e3", source: "col", target: "out", sourceHandle: "color", targetHandle: "surface" },
+      { id: "e4", source: "mat", target: "out", sourceHandle: "surface", targetHandle: "surface" },
+    ]
+
+    const r = compileNodePreview("nz", nodes, edges)
+    if (r.status !== "ok") throw new Error(`expected ok, got ${r.status === "error" ? r.error : r.status}`)
+    expect(r.source.glsl).not.toContain("u_sn_col_col")
+    expect(r.source.glsl).toContain("noise_col_nz")
+    // WebGL2 preview declares local v_world_pos / v_normal instead of undeclared varyings (compatible with RTT_VERT)
+    expect(r.source.glsl).not.toMatch(/^in vec3 v_world_pos;/m)
+    expect(r.source.glsl).not.toMatch(/^in vec3 v_normal;/m)
+    expect(r.source.glsl).toContain("vec3 v_world_pos = vec3(v_uv * 2.0 - 1.0, 0.0);")
+    // Three.js 3D preview preserves v_world_pos / v_uv without overwriting v_uv via gl_FragCoord
+    expect(r.source.glslThree).toMatch(/^in vec3 v_world_pos;/m)
+    expect(r.source.glslThree).not.toContain("#define v_uv (gl_FragCoord.xy / u_resolution)")
+
+    const naga = (wasm as unknown as { transpile_wgsl_wasm: (s: string, t: string) => { code?: string; error?: string } })
+      .transpile_wgsl_wasm(r.source.wgsl, "glsl")
+    expect(naga.error).toBeUndefined()
+  })
+
+  it("does not shadow built-in uv/u_time/u_resolution in math_expression WGSL or GLSL previews", () => {
+    wasm.initSync({ module: readFileSync(resolve(process.cwd(), "src/wasm/pkg/shaderstudio_wasm_bg.wasm")) })
+
+    const n = node("m_uv", {
+      type: "math_expression",
+      expression: "uv.x * sin(u_time) + (u_resolution.x * 0.0)",
+      outputType: "float",
+      inputNames: ["uv"],
+    })
+    const r = compileNodePreview("m_uv", [n], [])
+    if (r.status !== "ok") throw new Error(`expected ok, got ${r.status === "error" ? r.error : r.status}`)
+    expect(r.source.glsl).not.toContain("float uv = 0.0;")
+    expect(r.source.wgsl).toContain("let u_time = uniforms.time;")
+    expect(r.source.wgsl).toContain("let u_resolution = uniforms.resolution;")
+    expect(r.source.wgsl).not.toContain("let uv: f32 = 0.0;")
+
+    const naga = (wasm as unknown as { transpile_wgsl_wasm: (s: string, t: string) => { code?: string; error?: string } })
+      .transpile_wgsl_wasm(r.source.wgsl, "glsl")
+    expect(naga.error).toBeUndefined()
   })
 })
 

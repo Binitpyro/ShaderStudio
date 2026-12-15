@@ -1,6 +1,8 @@
+import { useState } from "react"
 import { useProjectStore, type EditorTab } from "@/stores/projectStore"
 import { useLayoutStore } from "@/stores/layoutStore"
 import { parseDiagnosticErrors } from "@/utils/diagnosticParser"
+import { ErrorBoundary } from "@/components/common/ErrorBoundary"
 import { Badge, Button, IconButton } from "@/components/ui"
 import { Terminal, Trash2, X, AlertCircle, AlertTriangle, ArrowUpRight } from "lucide-react"
 import { cn } from "@/lib/utils"
@@ -20,6 +22,7 @@ function detectTabFromError(
 }
 
 export function ConsoleDrawer() {
+  const [resetCount, setResetCount] = useState(0)
   const lastCompileError = useProjectStore((state) => state.lastCompileError)
   const setLastCompileError = useProjectStore((state) => state.setLastCompileError)
   const activeBackend = useProjectStore((state) => state.activeBackend)
@@ -55,7 +58,16 @@ export function ConsoleDrawer() {
 
   return (
     <div data-testid="console-drawer" className="flex h-full w-full select-none flex-col overflow-hidden border-t border-line bg-panel">
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-line px-3">
+      <ErrorBoundary
+        key={resetCount}
+        fallbackTitle="Console error"
+        fallbackMessage="The console drawer failed to render diagnostics."
+        onReset={() => {
+          useProjectStore.getState().setLastCompileError(null)
+          setResetCount((c) => c + 1)
+        }}
+      >
+        <div className="flex h-9 shrink-0 items-center justify-between border-b border-line px-3">
         <div className="flex items-center gap-2">
           <Terminal className="size-3.5 text-fg-subtle" />
           <span className="text-sm font-medium text-fg">Console & Diagnostics</span>
@@ -141,6 +153,7 @@ export function ConsoleDrawer() {
           </div>
         )}
       </div>
+      </ErrorBoundary>
     </div>
   )
 }

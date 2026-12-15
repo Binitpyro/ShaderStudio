@@ -1,10 +1,11 @@
 use super::reflection::ReflectedUniform;
+use super::{extract_glsl_parts, replace_token_boundary};
 
 pub fn transpile_to_godot(shader_source: &str, uniforms: &[ReflectedUniform]) -> String {
     let mut godot_uniforms = Vec::new();
 
     for u in uniforms {
-        if u.name == "u_time" || u.name == "time" || u.name == "u_resolution" || u.name == "resolution" {
+        if matches!(u.name.as_str(), "u_time" | "time" | "u_resolution" | "resolution" | "u_mouse") {
             continue;
         }
 
@@ -27,17 +28,33 @@ pub fn transpile_to_godot(shader_source: &str, uniforms: &[ReflectedUniform]) ->
         godot_uniforms.join("\n")
     };
 
-    let godot_body = shader_source
-        .replace("gl_FragCoord.xy", "FRAGCOORD.xy")
-        .replace("gl_FragCoord", "FRAGCOORD")
-        .replace("u_resolution.xy", "VIEWPORT_SIZE")
-        .replace("u_resolution", "VIEWPORT_SIZE")
-        .replace("resolution.xy", "VIEWPORT_SIZE")
-        .replace("resolution", "VIEWPORT_SIZE")
-        .replace("u_time", "TIME")
-        .replace("texture2D(", "texture(");
+    let (prelude, body) = extract_glsl_parts(shader_source);
+    let translate = |src: &str| {
+        let mut s = src.to_string();
+        for (target, rep) in [
+            ("gl_FragCoord.xy", "FRAGCOORD.xy"),
+            ("gl_FragCoord", "FRAGCOORD"),
+            ("u_resolution.xy", "VIEWPORT_SIZE"),
+            ("u_resolution", "VIEWPORT_SIZE"),
+            ("resolution.xy", "VIEWPORT_SIZE"),
+            ("resolution", "VIEWPORT_SIZE"),
+            ("u_time", "TIME"),
+            ("texture2D", "texture"),
+        ] {
+            s = replace_token_boundary(&s, target, rep);
+        }
+        s
+    };
 
-    let indented_body = godot_body
+    let translated_prelude = translate(&prelude);
+    let translated_body = translate(&body);
+    let prelude_section = if translated_prelude.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n", translated_prelude.trim())
+    };
+
+    let indented_body = translated_body
         .lines()
         .map(|l| format!("    {}", l))
         .collect::<Vec<_>>()
@@ -51,7 +68,7 @@ r#"// =====================================================================
 shader_type spatial;
 render_mode cull_back, diffuse_burley, specular_schlick_ggx;
 
-{uniforms_block}
+{uniforms_block}{prelude_section}
 
 void fragment() {{
     vec2 uv = UV;

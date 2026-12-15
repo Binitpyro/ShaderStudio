@@ -68,6 +68,16 @@ function formatBytes(bytes) {
   return `${mb.toFixed(2)} MB`;
 }
 
+function getDirSizeBytes(dirPath) {
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) total += getDirSizeBytes(full);
+    else if (entry.isFile()) total += fs.statSync(full).size;
+  }
+  return total;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const skipWasm = args.includes("--skip-wasm");
@@ -95,19 +105,8 @@ async function main() {
     const wasmFile = path.join(wasmOutDir, "shaderstudio_wasm_bg.wasm");
     if (fs.existsSync(wasmFile)) {
       const wasmStat = fs.statSync(wasmFile);
-
-      // Synchronize to public/wasm and dist/wasm
-      const publicWasmDir = path.join(ROOT, "public", "wasm");
-      const distWasmDir = path.join(ROOT, "dist", "wasm");
-      fs.mkdirSync(publicWasmDir, { recursive: true });
-      fs.mkdirSync(distWasmDir, { recursive: true });
-      fs.copyFileSync(wasmFile, path.join(publicWasmDir, "shaderstudio_wasm_bg.wasm"));
-      fs.copyFileSync(wasmFile, path.join(distWasmDir, "shaderstudio_wasm_bg.wasm"));
-
       logSuccess(`Generated WebAssembly package: ${formatBytes(wasmStat.size)}`);
-      console.log(`    ${colors.dim}→ src/wasm/pkg/shaderstudio_wasm_bg.wasm${colors.reset}`);
-      console.log(`    ${colors.dim}→ public/wasm/shaderstudio_wasm_bg.wasm${colors.reset}`);
-      console.log(`    ${colors.dim}→ dist/wasm/shaderstudio_wasm_bg.wasm${colors.reset}`);
+      console.log(`    ${colors.dim}→ src/wasm/pkg/shaderstudio_wasm_bg.wasm (bundled by Vite)${colors.reset}`);
     }
   } else {
     logStep(1, "Skipping Rust WebAssembly compilation (--skip-wasm flag passed)");
@@ -128,21 +127,28 @@ async function main() {
   logStep(3, "Building Production Web Assets with Vite (dist/)");
   runCommand("npx", ["vite", "build"]);
 
-  // Step 5: Assert Chunk Sizes
-  logStep(4, "Analyzing Production Bundle Chunks");
+  // Step 5: Assert Chunk Sizes & Total Bundle Size (< 15 MB)
+  logStep(4, "Analyzing Production Bundle Chunks & Total Size");
   const distDir = path.join(ROOT, "dist");
   const assetsDir = path.join(distDir, "assets");
+  let bundledWasmRel = "(not emitted)";
 
   if (fs.existsSync(assetsDir)) {
-    const files = fs.readdirSync(assetsDir);
+    const files = fs
+      .readdirSync(assetsDir)
+      .sort((a, b) => fs.statSync(path.join(assetsDir, b)).size - fs.statSync(path.join(assetsDir, a)).size);
     let entryChunkSize = 0;
     let entryChunkName = "";
 
-    console.log(`\n  ${colors.dim}Asset Bundle Breakdown:${colors.reset}`);
+    console.log(`\n  ${colors.dim}Asset Bundle Breakdown (largest first):${colors.reset}`);
     for (const file of files) {
       const filePath = path.join(assetsDir, file);
       const stat = fs.statSync(filePath);
       const sizeStr = formatBytes(stat.size).padStart(10);
+
+      if (file.includes("shaderstudio_wasm_bg") && file.endsWith(".wasm")) {
+        bundledWasmRel = path.relative(process.cwd(), filePath);
+      }
 
       if (file.startsWith("index-") && file.endsWith(".js")) {
         entryChunkSize = stat.size;
@@ -170,11 +176,19 @@ async function main() {
     }
   }
 
+  const maxDistBytes = 15 * 1024 * 1024;
+  const totalDistBytes = fs.existsSync(distDir) ? getDirSizeBytes(distDir) : 0;
+  if (totalDistBytes >= maxDistBytes) {
+    logError(`Total dist/ bundle size ${formatBytes(totalDistBytes)} exceeds the 15.00 MB budget!`);
+    process.exit(1);
+  }
+  logSuccess(`Total dist/ bundle size: ${formatBytes(totalDistBytes)} (< 15.00 MB budget)`);
+
   const totalDuration = ((Date.now() - totalStart) / 1000).toFixed(2);
   console.log(`\n${colors.bold}${colors.green}================================================================${colors.reset}`);
   console.log(`  ${colors.bold}${colors.green}✓ Full Build Succeeded in ${totalDuration}s${colors.reset}`);
-  console.log(`  Output directory:   ${path.relative(process.cwd(), distDir)}`);
-  console.log(`  WebAssembly Binary: ${path.relative(process.cwd(), path.join(distDir, "wasm", "shaderstudio_wasm_bg.wasm"))}`);
+  console.log(`  Output directory:   ${path.relative(process.cwd(), distDir)} (${formatBytes(totalDistBytes)})`);
+  console.log(`  WebAssembly Binary: ${bundledWasmRel}`);
   console.log(`  To package standalone executable, run: npm run build:exe`);
   console.log(`${colors.bold}${colors.green}================================================================${colors.reset}\n`);
 }

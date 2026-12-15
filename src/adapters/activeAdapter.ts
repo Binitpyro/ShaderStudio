@@ -1,4 +1,5 @@
 import { useProjectStore } from "@/stores/projectStore"
+import { renderCoordinator } from "@/core/renderCoordinator"
 import type { RenderAdapter } from "@/adapters/types"
 
 type Backend = "webgpu" | "webgl2" | "threejs"
@@ -21,4 +22,19 @@ export function getActiveAdapter(): RenderAdapter | null {
 /** Already-loaded webgpu adapter (compute UI hooks); null before load, when Viewport compiles current state on mount. */
 export function getLoadedWebgpuAdapter(): RenderAdapter | null {
   return registry.webgpu ?? null
+}
+
+/** Clears cached uniform overrides across all loaded/active adapter instances so project/template loads take effect cleanly. */
+export function resetCachedAdapterUniforms(): void {
+  const seen = new Set<RenderAdapter>()
+  for (const adapter of Object.values(registry)) {
+    if (adapter && !seen.has(adapter)) {
+      seen.add(adapter)
+      adapter.resetUniformCache?.()
+    }
+  }
+  const active = renderCoordinator.getActiveAdapter() as RenderAdapter | null
+  if (active && !seen.has(active) && typeof active.resetUniformCache === "function") {
+    active.resetUniformCache()
+  }
 }

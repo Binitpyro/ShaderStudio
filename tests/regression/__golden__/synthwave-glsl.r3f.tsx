@@ -1,5 +1,6 @@
+import { useRef } from 'react';
 import * as THREE from 'three';
-import { extend } from '@react-three/fiber';
+import { extend, useFrame, useThree } from '@react-three/fiber';
 import { shaderMaterial } from '@react-three/drei';
 
 export const CustomShaderMaterial = shaderMaterial(
@@ -14,7 +15,7 @@ export const CustomShaderMaterial = shaderMaterial(
   /* fragment */ `
     precision highp float;
     
-    in vec3 v_world_pos;
+    varying vec3 v_world_pos;
     
     uniform float u_time;
     uniform vec3 u_gridColor;
@@ -71,9 +72,18 @@ export const CustomShaderMaterial = shaderMaterial(
 
 extend({ CustomShaderMaterial });
 
-export const StorybookPreview = () => (
-  <mesh>
-    <planeGeometry args={[2, 2]} />
-    <CustomShaderMaterial />
-  </mesh>
-);
+export const StorybookPreview = () => {
+  const materialRef = useRef<any>(null);
+  const { size } = useThree();
+  useFrame((_, delta) => {
+    if (!materialRef.current) return;
+    materialRef.current.u_time += delta;
+    materialRef.current.u_resolution?.set(size.width, size.height);
+  });
+  return (
+    <mesh>
+      <planeGeometry args={[2, 2]} />
+      <CustomShaderMaterial ref={materialRef} />
+    </mesh>
+  );
+};

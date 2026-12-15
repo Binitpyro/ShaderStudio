@@ -1,5 +1,6 @@
 import type { Node, Edge } from "@xyflow/react"
 import { useProjectStore, compileQueue, type BackendType, type UniformValue } from "@/stores/projectStore"
+import { resetCachedAdapterUniforms } from "@/adapters/activeAdapter"
 import { compileGraph, type GraphNodeData } from "./graphCompiler"
 import { STARTER_NODES, STARTER_EDGES, STARTER_VERT_GLSL } from "./defaultStarterScene"
 import { SDF_VERT_GLSL } from "./sdf/sdfCompiler"
@@ -94,8 +95,8 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
 /** The graph a template leaves in the project: its own SDF graph, or the current/starter mesh graph with the template's geometry. */
 export function resolveTemplateGraph(template: ShaderTemplate, nodes: Node<GraphNodeData>[], edges: Edge[]): TemplateGraph {
   if (template.graph) return clone(template.graph)
-  // A leftover raymarch graph would keep overriding the sources: go back to the plain mesh -> material -> output graph.
-  const plain = nodes.length === 0 || nodes.some((n) => n.data.type === "raymarch")
+  // A leftover raymarch or shader_* graph would keep overriding the sources: go back to the plain mesh -> material -> output graph.
+  const plain = nodes.length === 0 || nodes.some((n) => n.data.type === "raymarch" || n.data.type?.startsWith("shader_"))
   const base: TemplateGraph = plain ? { nodes: clone(STARTER_NODES), edges: clone(STARTER_EDGES) } : { nodes, edges }
   return {
     nodes: base.nodes.map((n) => (n.type === "mesh" ? { ...n, data: { ...n.data, geometry: template.geometry } } : n)),
@@ -105,6 +106,7 @@ export function resolveTemplateGraph(template: ShaderTemplate, nodes: Node<Graph
 
 /** Writes a template into the open project. Both sources, uniforms and (for SDF) the graph; the active backend is left alone. */
 export function applyTemplate(template: ShaderTemplate): void {
+  resetCachedAdapterUniforms()
   const s = useProjectStore.getState()
   if (template.wgsl) s.setShaderSource(template.wgsl, "wgsl")
   if (template.glsl) s.setShaderSource(template.glsl, "glsl")

@@ -6,6 +6,8 @@ import {
   BUILTIN_FRESNEL_RIM,
   BUILTIN_NOISE_GEN,
   BUILTIN_UV_DISTORTION,
+  exportSubGraphToJson,
+  importSubGraphFromJson,
   type SubGraphDefinition,
   type SubGraphNodeData,
 } from "@/core/subGraphLibrary"
@@ -368,6 +370,34 @@ describe("R1a: Sub-graph / Group Nodes & Library", () => {
       // Verifies hyphens were replaced with underscores for valid shader identifier syntax
       expect((powerUniform?.data as any).name).toBe("u_subgraph_1729285000000_power")
       expect((powerUniform?.data as any).defaultValue).toBe(3.5)
+    })
+
+    it("uses valid material handles on built-in sub-graphs and round-trips JSON serialization", () => {
+      expect(BUILTIN_UV_DISTORTION.edges.find((e) => e.id === "ue2")?.targetHandle).toBe("texture")
+      expect(BUILTIN_UV_DISTORTION.inputs.find((p) => p.id === "distortionTex")?.internalHandleId).toBe("texture")
+
+      const customDef: SubGraphDefinition = {
+        id: "user-glow",
+        name: "User Glow",
+        description: "Reusable glow subgraph",
+        category: "User",
+        isBuiltin: false,
+        inputs: [{ id: "in_col", name: "Color", type: "vec3", direction: "input", internalNodeId: "mat_1" }],
+        outputs: [{ id: "out_col", name: "Out", type: "vec3", direction: "output", internalNodeId: "mat_1" }],
+        nodes: [{ id: "mat_1", position: { x: 0, y: 0 }, data: { type: "material", shaderPath: "glow.frag" } }],
+        edges: [],
+      }
+      const json = exportSubGraphToJson(customDef)
+      const parsed = importSubGraphFromJson(json)
+      expect(parsed).toMatchObject({ id: "user-glow", name: "User Glow" })
+
+      customLib.importFromJson(json)
+      expect(customLib.has("user-glow")).toBe(true)
+      const libJson = customLib.toJSON()
+      const freshLib = new SubGraphLibrary()
+      freshLib.fromJSON(libJson)
+      expect(freshLib.has("user-glow")).toBe(true)
+      expect(() => freshLib.importFromJson(freshLib.exportToJson("builtin-fresnel-rim"))).toThrow(/Cannot overwrite built-in/)
     })
   })
 })

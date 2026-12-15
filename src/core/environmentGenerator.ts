@@ -72,6 +72,13 @@ export const ENVIRONMENT_PRESETS: EnvironmentPresetMetadata[] = [
     keyColor: "#06b6d4",
     imageSrc: "/environments/neutral.jpg",
   },
+  {
+    id: "custom",
+    name: "Custom Panorama",
+    description: "User-uploaded or external equirectangular panorama texture.",
+    keyColor: "#94a3b8",
+    imageSrc: "/environments/neutral.jpg",
+  },
 ]
 
 export interface RGB {
@@ -321,6 +328,7 @@ export function evaluateEnvironmentRadiance(
       }
     }
 
+    case "custom":
     case "clean_neutral":
     default: {
       // Photographic daylight studio
@@ -348,7 +356,8 @@ export function evaluateEnvironmentRadiance(
 export function generateEnvironmentRGBA(
   preset: EnvironmentPreset,
   width = 512,
-  height = 256
+  height = 256,
+  timeOfDay = 12.0
 ): Uint8ClampedArray {
   const totalPixels = width * height
   const buffer = new Uint8ClampedArray(totalPixels * 4)
@@ -359,7 +368,7 @@ export function generateEnvironmentRGBA(
     for (let px = 0; px < width; px++) {
       const u = px / (width - 1)
       const dir = uvToDirection(u, v)
-      const hdr = evaluateEnvironmentRadiance(dir, preset)
+      const hdr = evaluateEnvironmentRadiance(dir, preset, timeOfDay)
 
       // Reinhard tone mapping: color / (1 + color) with gamma 2.2 correction
       const tmR = hdr.r / (1.0 + hdr.r)
@@ -383,7 +392,8 @@ export function generateEnvironmentRGBA(
 export function generateEnvironmentCanvas(
   preset: EnvironmentPreset,
   width = 512,
-  height = 256
+  height = 256,
+  timeOfDay = 12.0
 ): HTMLCanvasElement | null {
   if (typeof document === "undefined") return null
   const canvas = document.createElement("canvas")
@@ -392,7 +402,7 @@ export function generateEnvironmentCanvas(
   const ctx = canvas.getContext("2d")
   if (!ctx) return null
 
-  const rgba = generateEnvironmentRGBA(preset, width, height)
+  const rgba = generateEnvironmentRGBA(preset, width, height, timeOfDay)
   const imgData = ctx.createImageData(width, height)
   imgData.data.set(rgba)
   ctx.putImageData(imgData, 0, 0)
@@ -405,9 +415,10 @@ export function generateEnvironmentCanvas(
 export function generateEnvironmentDataUrl(
   preset: EnvironmentPreset,
   width = 512,
-  height = 256
+  height = 256,
+  timeOfDay = 12.0
 ): string {
-  const canvas = generateEnvironmentCanvas(preset, width, height)
+  const canvas = generateEnvironmentCanvas(preset, width, height, timeOfDay)
   if (!canvas) {
     // Return empty 1x1 data URL fallback in headless/node environments
     return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="

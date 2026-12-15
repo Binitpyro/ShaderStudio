@@ -525,7 +525,7 @@ export function Viewport({ className }: ViewportProps) {
           )}
         </div>
       )}
-      <PerfOverlay className="absolute" />
+      <PerfOverlay className={mode === "3d_object" ? "top-2 right-28" : "top-2 right-2"} />
       <div className="absolute bottom-2 right-2 z-20 flex items-center gap-1.5">
         <button
           onClick={() => setIsVideoModalOpen(true)}

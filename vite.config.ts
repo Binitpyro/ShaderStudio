@@ -7,9 +7,22 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
+      "@": path.resolve(import.meta.dirname, "./src"),
     },
   },
   // Cargo writes locked .dll/.pdb files under target/ while building; watching them crashes the dev server on Windows.
   server: { watch: { ignored: ["**/target/**"] } },
+  build: {
+    chunkSizeWarningLimit: 4000,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("monaco-editor") || id.includes("@monaco-editor")) return "vendor-monaco"
+          if (id.includes("three")) return "vendor-three"
+          if (id.includes("@xyflow") || id.includes("reactflow")) return "vendor-xyflow"
+          if (id.includes("lucide-react") || id.includes("@radix-ui")) return "vendor-ui"
+        },
+      },
+    },
+  },
 })

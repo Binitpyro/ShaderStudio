@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import { readFileSync } from "fs"
 import { resolve } from "path"
-import { SHADER_TEMPLATES, TEMPLATE_CATEGORY_NAMES, applyTemplate, normalizeTemplate, type RawShaderTemplate } from "@/core/templates"
+import { SHADER_TEMPLATES, TEMPLATE_CATEGORY_NAMES, applyTemplate, normalizeTemplate, resolveTemplateGraph, type RawShaderTemplate } from "@/core/templates"
+import { resetCachedAdapterUniforms } from "@/adapters/activeAdapter"
+import { renderCoordinator } from "@/core/renderCoordinator"
 import { TEMPLATE_CATEGORIES } from "@/components/sidebars/TemplatesSidebar"
 import { parseWgslUniforms } from "@/parsers/wgslUniforms"
 import { parseGlslUniforms } from "@/parsers/glslUniforms"
@@ -173,6 +175,33 @@ describe("templates run on every backend", () => {
       const s = useProjectStore.getState()
       expect(s._graphNodes.map((n) => n.id)).toEqual(t.graph!.nodes.map((n) => n.id))
       for (const name of Object.keys(t.sdfUniforms!)) expect(s.uniformValues[name]).toBeDefined()
+    })
+
+    it("resolveTemplateGraph resets shader_* graph nodes when applying a plain template", () => {
+      const staleNodes = [
+        { id: "sn1", type: "shader_math", position: { x: 0, y: 0 }, data: { label: "Math", type: "shader_math", operation: "add", value1: 0.5, value2: 0.5 } },
+        { id: "sn2", type: "shader_color", position: { x: 100, y: 0 }, data: { label: "Color", type: "shader_color", color: [1, 0, 0, 1] } },
+      ] as any
+      const staleEdges = [{ id: "e1", source: "sn1", target: "sn2" }] as any
+      const plainGraph = resolveTemplateGraph(plain[0], staleNodes, staleEdges)
+      expect(plainGraph.nodes.map((n) => n.id)).not.toContain("sn1")
+      expect(plainGraph.nodes.map((n) => n.id)).not.toContain("sn2")
+      expect(plainGraph.edges.some((e) => e.id === "e1")).toBe(false)
+    })
+
+    it("applyTemplate resets cached adapter uniforms via resetCachedAdapterUniforms", () => {
+      const resetUniformCache = vi.fn()
+      const getActiveSpy = vi.spyOn(renderCoordinator, "getActiveAdapter").mockReturnValue({ resetUniformCache } as any)
+      try {
+        resetCachedAdapterUniforms()
+        expect(resetUniformCache).toHaveBeenCalledTimes(1)
+
+        resetUniformCache.mockClear()
+        applyTemplate(plain[0])
+        expect(resetUniformCache).toHaveBeenCalledTimes(1)
+      } finally {
+        getActiveSpy.mockRestore()
+      }
     })
   })
 })

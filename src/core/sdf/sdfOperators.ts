@@ -95,8 +95,9 @@ export function evaluateDomainOperator(
     case "repetition": {
       const c = params.repetitionSpacing ?? [3, 3, 3]
       const mod = (val: number, period: number) => {
-        const half = 0.5 * period
-        return ((val + half) % period + period) % period - half
+        const safePeriod = period > 1e-5 ? period : 1e-5
+        const half = 0.5 * safePeriod
+        return ((val + half) % safePeriod + safePeriod) % safePeriod - half
       }
       return [mod(p[0], c[0]), mod(p[1], c[1]), mod(p[2], c[2])]
     }
@@ -134,22 +135,26 @@ float opIntersection(float d1, float d2) {
 }
 
 float opSmoothUnion(float d1, float d2, float k) {
-  float h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
-  return mix(d2, d1, h) - k * h * (1.0 - h);
+  float sk = max(k, 1e-5);
+  float h = clamp(0.5 + 0.5 * (d2 - d1) / sk, 0.0, 1.0);
+  return mix(d2, d1, h) - sk * h * (1.0 - h);
 }
 
 float opSmoothSubtraction(float d1, float d2, float k) {
-  float h = clamp(0.5 - 0.5 * (d2 + d1) / k, 0.0, 1.0);
-  return mix(d2, -d1, h) + k * h * (1.0 - h);
+  float sk = max(k, 1e-5);
+  float h = clamp(0.5 - 0.5 * (d2 + d1) / sk, 0.0, 1.0);
+  return mix(d2, -d1, h) + sk * h * (1.0 - h);
 }
 
 float opSmoothIntersection(float d1, float d2, float k) {
-  float h = clamp(0.5 - 0.5 * (d2 - d1) / k, 0.0, 1.0);
-  return mix(d2, d1, h) + k * h * (1.0 - h);
+  float sk = max(k, 1e-5);
+  float h = clamp(0.5 - 0.5 * (d2 - d1) / sk, 0.0, 1.0);
+  return mix(d2, d1, h) + sk * h * (1.0 - h);
 }
 
 vec3 opRepetition(vec3 p, vec3 c) {
-  return mod(p + 0.5 * c, c) - 0.5 * c;
+  vec3 sc = max(c, vec3(1e-5));
+  return mod(p + 0.5 * sc, sc) - 0.5 * sc;
 }
 
 vec3 opTwist(vec3 p, float k) {
@@ -178,23 +183,27 @@ fn opIntersection(d1: f32, d2: f32) -> f32 {
 }
 
 fn opSmoothUnion(d1: f32, d2: f32, k: f32) -> f32 {
-  let h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
-  return mix(d2, d1, h) - k * h * (1.0 - h);
+  let sk = max(k, 1e-5);
+  let h = clamp(0.5 + 0.5 * (d2 - d1) / sk, 0.0, 1.0);
+  return mix(d2, d1, h) - sk * h * (1.0 - h);
 }
 
 fn opSmoothSubtraction(d1: f32, d2: f32, k: f32) -> f32 {
-  let h = clamp(0.5 - 0.5 * (d2 + d1) / k, 0.0, 1.0);
-  return mix(d2, -d1, h) + k * h * (1.0 - h);
+  let sk = max(k, 1e-5);
+  let h = clamp(0.5 - 0.5 * (d2 + d1) / sk, 0.0, 1.0);
+  return mix(d2, -d1, h) + sk * h * (1.0 - h);
 }
 
 fn opSmoothIntersection(d1: f32, d2: f32, k: f32) -> f32 {
-  let h = clamp(0.5 - 0.5 * (d2 - d1) / k, 0.0, 1.0);
-  return mix(d2, d1, h) + k * h * (1.0 - h);
+  let sk = max(k, 1e-5);
+  let h = clamp(0.5 - 0.5 * (d2 - d1) / sk, 0.0, 1.0);
+  return mix(d2, d1, h) + sk * h * (1.0 - h);
 }
 
 fn opRepetition(p: vec3f, c: vec3f) -> vec3f {
-  let halfC = 0.5 * c;
-  return ((p + halfC) % c + c) % c - halfC;
+  let sc = max(c, vec3f(1e-5));
+  let halfC = 0.5 * sc;
+  return ((p + halfC) % sc + sc) % sc - halfC;
 }
 
 fn opTwist(p: vec3f, k: f32) -> vec3f {

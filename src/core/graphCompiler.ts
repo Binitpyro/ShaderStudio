@@ -16,8 +16,13 @@ import type { SubGraphDefinition, SubGraphLibrary, SubGraphNodeData } from "./su
 import { subGraphLibrary } from "./subGraphLibrary"
 import { customNodeRegistry } from "./customNodeSdk"
 import { validateMathExpression, compileMathExpressionToGlsl, compileMathExpressionToWgsl } from "./mathExpressionValidator"
+import type { ShaderNodeData } from "./shaderNodes/shaderNodeTypes"
+import { compileShaderGraph, type CompiledShaderResult } from "./shaderNodes/shaderGraphCompiler"
+import type { UniformValue } from "@/stores/projectStore"
 
 export type { SubGraphNodeData } from "./subGraphLibrary"
+export type { ShaderNodeData } from "./shaderNodes/shaderNodeTypes"
+export { compileShaderGraph, type CompiledShaderResult } from "./shaderNodes/shaderGraphCompiler"
 
 export interface CustomNodeData extends Record<string, unknown> {
   type: "custom"
@@ -120,6 +125,7 @@ export type GraphNodeData =
   | MathExpressionNodeData
   | CommentNodeData
   | FrameNodeData
+  | ShaderNodeData
 
 export interface MeshStep { type: "mesh"; geometry: "cube" | "sphere" | "plane" | "torus_knot" | "custom" }
 export interface ComputeStep {
@@ -170,6 +176,14 @@ export interface CustomStep {
   parameters: Record<string, any>
   snippet?: string
 }
+export interface ShaderPipelineStep {
+  type: "shader_pipeline"
+  id: string
+  glslSource: string
+  wgslSource: string
+  uniforms?: Record<string, UniformValue>
+}
+
 export type RenderStep =
   | MeshStep
   | ComputeStep
@@ -180,9 +194,15 @@ export type RenderStep =
   | RaymarchStep
   | MathExpressionStep
   | CustomStep
+  | ShaderPipelineStep
 export type RenderQueue = RenderStep[]
 
-export interface CompileResult { queue: RenderQueue; error: string | null }
+export interface CompileResult {
+  queue: RenderQueue
+  error: string | null
+  shaderSources?: { glsl: string; wgsl: string } | null
+  shaderUniforms?: Record<string, UniformValue> | null
+}
 
 interface NodeWithEdges { node: Node<GraphNodeData>; inputs: Edge[]; outputs: Edge[] }
 
@@ -534,7 +554,40 @@ export function compileGraph(
     }
   }
 
-  return { queue, error: null }
+  let shaderResult: CompiledShaderResult
+  try {
+    shaderResult = compileShaderGraph(renderableNodes, flattenedEdges)
+  } catch (err) {
+    return {
+      queue: [],
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
+  let shaderSources: { glsl: string; wgsl: string } | null = null
+  let shaderUniforms: Record<string, UniformValue> | null = null
+
+  if (shaderResult.isShaderGraph) {
+    shaderSources = { glsl: shaderResult.glsl, wgsl: shaderResult.wgsl }
+    shaderUniforms = shaderResult.uniforms
+
+    // Ensure a mesh step exists if not already present
+    const hasMesh = queue.some((s) => s.type === "mesh")
+    if (!hasMesh) {
+      const explicitMeshNode = renderableNodes.find((n) => n.data.type === "mesh")
+      const geometry = explicitMeshNode ? (explicitMeshNode.data as MeshNodeData).geometry : "torus_knot"
+      queue.unshift({ type: "mesh", geometry })
+    }
+
+    queue.push({
+      type: "shader_pipeline",
+      id: "shader_graph",
+      glslSource: shaderResult.glsl,
+      wgslSource: shaderResult.wgsl,
+      uniforms: shaderResult.uniforms,
+    })
+  }
+
+  return { queue, error: null, shaderSources, shaderUniforms }
 }
 
 export function buildSdfTree(
@@ -641,8 +694,26 @@ function validateGraph(nodes: Node<GraphNodeData>[], edges: Edge[]): string | nu
     }
   }
 
+  const hasShaderAncestor = (startId: string): boolean => {
+    const seen = new Set<string>()
+    const stack = [startId]
+    while (stack.length > 0) {
+      const cur = stack.pop()!
+      if (seen.has(cur)) continue
+      seen.add(cur)
+      const n = nodes.find((nd) => nd.id === cur)
+      if (n?.data.type?.startsWith("shader_")) return true
+      for (const e of edges) {
+        if (e.target === cur && !seen.has(e.source)) stack.push(e.source)
+      }
+    }
+    return false
+  }
+
   const materialNodes = nodes.filter((n) => n.data.type === "material" && reachable.has(n.id))
   for (const matNode of materialNodes) {
+    if (hasShaderAncestor(matNode.id)) continue
+
     const meshInput = edges.find((e) => e.target === matNode.id && (e.targetHandle === "mesh" || e.targetHandle === null || e.targetHandle === "geometry"))
     if (!meshInput) return `Material node "${matNode.id}" is missing a mesh input.`
     const sourceNode = nodes.find((n) => n.id === meshInput.source)

@@ -164,12 +164,15 @@ float sdCylinder(vec3 p, vec2 h) {
 
 float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
   vec3 pa = p - a, ba = b - a;
-  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  float baDot = max(dot(ba, ba), 1e-8);
+  float h = clamp(dot(pa, ba) / baDot, 0.0, 1.0);
   return length(pa - ba * h) - r;
 }
 
 float sdPlane(vec3 p, vec3 n, float h) {
-  return dot(p, normalize(n)) + h;
+  float nLen = length(n);
+  vec3 nn = nLen > 1e-6 ? (n / nLen) : vec3(0.0, 1.0, 0.0);
+  return dot(p, nn) + h;
 }
 `
 
@@ -200,11 +203,14 @@ fn sdCylinder(p: vec3f, h: vec2f) -> f32 {
 fn sdCapsule(p: vec3f, a: vec3f, b: vec3f, r: f32) -> f32 {
   let pa = p - a;
   let ba = b - a;
-  let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  let baDot = max(dot(ba, ba), 1e-8);
+  let h = clamp(dot(pa, ba) / baDot, 0.0, 1.0);
   return length(pa - ba * h) - r;
 }
 
 fn sdPlane(p: vec3f, n: vec3f, h: f32) -> f32 {
-  return dot(p, normalize(n)) + h;
+  let nLen = length(n);
+  let nn = select(vec3f(0.0, 1.0, 0.0), n / max(nLen, 1e-6), nLen > 1e-6);
+  return dot(p, nn) + h;
 }
 `

@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from "react"
+import { useState, useEffect, useRef, useCallback } from "react"
+import { useDialogA11y } from "@/lib/useDialogA11y"
 import {
   Box,
   Circle,
@@ -18,6 +19,12 @@ import {
   Calculator,
   MessageSquare,
   LayoutGrid,
+  Compass,
+  Blend,
+  Split,
+  Hash,
+  Grid,
+  Palette,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { IconButton, Kbd } from "@/components/ui"
@@ -121,6 +128,151 @@ export const NODE_PALETTE_ITEMS: PaletteNodeItem[] = [
     description: "Provides elapsed time clock (u_time) for animated vertex and pixel effects.",
     icon: Clock,
     defaultData: { type: "time" },
+  },
+
+  // Blender-style Shader Nodes
+  {
+    id: "shader-principled-bsdf",
+    label: "Principled BSDF",
+    type: "shader_principled_bsdf",
+    category: "Shading",
+    description: "Physically-based surface shader with Base Color, Metallic, Roughness, Normal, and Emission.",
+    icon: Sparkles,
+    defaultData: {
+      type: "shader_principled_bsdf",
+      baseColor: [0.8, 0.8, 0.8, 1.0],
+      metallic: 0.0,
+      roughness: 0.5,
+      ior: 1.45,
+      alpha: 1.0,
+      emissionColor: [0, 0, 0, 1],
+      emissionStrength: 0.0,
+    },
+  },
+  {
+    id: "shader-math",
+    label: "Math Node",
+    type: "shader_math",
+    category: "Shading",
+    description: "Performs scalar arithmetic, trigonometric, comparison, or rounding operations on values.",
+    icon: Calculator,
+    defaultData: { type: "shader_math", operation: "add", value1: 0.5, value2: 0.5 },
+  },
+  {
+    id: "shader-vector-math",
+    label: "Vector Math",
+    type: "shader_vector_math",
+    category: "Shading",
+    description: "Performs 3D vector arithmetic (Dot Product, Cross Product, Normalize, Scale, Distance, Reflect).",
+    icon: Compass,
+    defaultData: { type: "shader_vector_math", operation: "add", vector1: [0, 0, 0], vector2: [0, 0, 0], scale: 1.0 },
+  },
+  {
+    id: "shader-mix",
+    label: "Mix Node",
+    type: "shader_mix",
+    category: "Shading",
+    description: "Blends two colors, vectors, or floats with factor and blend modes (Multiply, Screen, Overlay, etc.).",
+    icon: Blend,
+    defaultData: { type: "shader_mix", dataType: "color", blendMode: "mix", factor: 0.5, colorA: [0, 0, 0, 1], colorB: [1, 1, 1, 1] },
+  },
+  {
+    id: "shader-color-ramp",
+    label: "Color Ramp",
+    type: "shader_color_ramp",
+    category: "Shading",
+    description: "Maps a scalar factor through a multi-stop color gradient with linear, ease, or constant interpolation.",
+    icon: Palette,
+    defaultData: {
+      type: "shader_color_ramp",
+      factor: 0.5,
+      interpolation: "linear",
+      stops: [
+        { id: "s0", position: 0.0, color: [0, 0, 0, 1] },
+        { id: "s1", position: 1.0, color: [1, 1, 1, 1] },
+      ],
+    },
+  },
+  {
+    id: "shader-noise",
+    label: "Noise Texture",
+    type: "shader_noise",
+    category: "Shading",
+    description: "Procedural 3D Simplex or Voronoi noise generator producing scalar factor and color outputs.",
+    icon: Sparkles,
+    defaultData: { type: "shader_noise", noiseType: "simplex", scale: 5.0, detail: 2.0, roughness: 0.5, distortion: 0.0 },
+  },
+  {
+    id: "shader-combine-xyz",
+    label: "Combine XYZ",
+    type: "shader_combine_xyz",
+    category: "Shading",
+    description: "Combines three scalar float inputs into a 3D vector.",
+    icon: Layers,
+    defaultData: { type: "shader_combine_xyz", x: 0, y: 0, z: 0 },
+  },
+  {
+    id: "shader-separate-xyz",
+    label: "Separate XYZ",
+    type: "shader_separate_xyz",
+    category: "Shading",
+    description: "Splits a 3D vector into individual X, Y, and Z scalar float outputs.",
+    icon: Split,
+    defaultData: { type: "shader_separate_xyz", vector: [0, 0, 0] },
+  },
+  {
+    id: "shader-combine-color",
+    label: "Combine Color",
+    type: "shader_combine_color",
+    category: "Shading",
+    description: "Combines three channels (RGB or HSV) into a Color output.",
+    icon: Layers,
+    defaultData: { type: "shader_combine_color", mode: "rgb", red: 1, green: 1, blue: 1 },
+  },
+  {
+    id: "shader-separate-color",
+    label: "Separate Color",
+    type: "shader_separate_color",
+    category: "Shading",
+    description: "Splits a Color into individual Red/Green/Blue or Hue/Sat/Val scalar components.",
+    icon: Split,
+    defaultData: { type: "shader_separate_color", mode: "rgb", color: [1, 1, 1, 1] },
+  },
+  {
+    id: "shader-value",
+    label: "Value Node",
+    type: "shader_value",
+    category: "Shading",
+    description: "Constant scalar float value provider with real-time numeric control.",
+    icon: Hash,
+    defaultData: { type: "shader_value", value: 1.0 },
+  },
+  {
+    id: "shader-color",
+    label: "RGB Color",
+    type: "shader_color",
+    category: "Shading",
+    description: "Constant RGBA color provider with interactive color picker.",
+    icon: Palette,
+    defaultData: { type: "shader_color", color: [0.8, 0.8, 0.8, 1.0] },
+  },
+  {
+    id: "shader-map-range",
+    label: "Map Range",
+    type: "shader_map_range",
+    category: "Shading",
+    description: "Remaps a scalar value from [From Min, From Max] to [To Min, To Max] with linear, smoothstep, or stepped falloff.",
+    icon: Sliders,
+    defaultData: { type: "shader_map_range", interpolation: "linear", clamp: true, value: 0.5, fromMin: 0, fromMax: 1, toMin: 0, toMax: 1 },
+  },
+  {
+    id: "shader-tex-coord",
+    label: "Texture Coordinate",
+    type: "shader_tex_coord",
+    category: "Shading",
+    description: "Provides geometry surface texture coordinates (UV, Normal, World Position).",
+    icon: Grid,
+    defaultData: { type: "shader_tex_coord" },
   },
 
   // Post-Processing
@@ -337,13 +489,18 @@ export function NodePaletteModal({ isOpen, onClose, onSelectNode }: NodePaletteM
   const [activeCategory, setActiveCategory] = useState<string>("All")
   const [selectedIndex, setSelectedIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const stableOnClose = useCallback(() => onCloseRef.current(), [])
+
+  useDialogA11y(dialogRef, isOpen, stableOnClose)
 
   useEffect(() => {
     if (isOpen) {
       setSearch("")
       setActiveCategory("All")
       setSelectedIndex(0)
-      setTimeout(() => inputRef.current?.focus(), 50)
     }
   }, [isOpen])
 
@@ -394,10 +551,7 @@ export function NodePaletteModal({ isOpen, onClose, onSelectNode }: NodePaletteM
     .map((x) => x.item)
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.stopPropagation()
-      onClose()
-    } else if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown") {
       e.preventDefault()
       setSelectedIndex((prev) => (prev + 1) % Math.max(1, filteredItems.length))
     } else if (e.key === "ArrowUp") {
@@ -420,10 +574,12 @@ export function NodePaletteModal({ isOpen, onClose, onSelectNode }: NodePaletteM
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="Add node"
-        className="flex max-h-[70vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-line bg-overlay shadow-lg"
+        className="flex max-h-[70vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-line bg-overlay shadow-lg focus:outline-none"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >

@@ -3,7 +3,7 @@ import { Handle, Position, type HandleProps } from "@xyflow/react"
 import { cn } from "@/lib/utils"
 
 /** Port colour coding by data type (design tokens only). */
-export type PortType = "geometry" | "texture" | "audio" | "value" | "surface"
+export type PortType = "geometry" | "texture" | "audio" | "value" | "surface" | "float" | "vector" | "color" | "shader"
 
 const PORT_CLASS: Record<PortType, string> = {
   geometry: "!bg-info",
@@ -11,6 +11,10 @@ const PORT_CLASS: Record<PortType, string> = {
   audio: "!bg-success",
   value: "!bg-brand-text",
   surface: "!bg-fg-muted",
+  float: "!bg-zinc-400",
+  vector: "!bg-indigo-500",
+  color: "!bg-amber-400",
+  shader: "!bg-emerald-500",
 }
 
 /** A React Flow handle styled by port type: 12px dot, grows on hover. Its enlarged hit area lives in index.css ([data-port]). */

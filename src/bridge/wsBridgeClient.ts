@@ -1,4 +1,4 @@
-import { useProjectStore } from "@/stores/projectStore"
+import { useProjectStore, type UniformValue } from "@/stores/projectStore"
 import { useFileSystemStore } from "@/stores/fileSystemStore"
 import {
   isBridgeFileMessage,
@@ -6,17 +6,23 @@ import {
   isAgentExecuteMessage,
   isAgentCaptureMessage,
   isAgentDiagnosticsMessage,
+  isAgentToolRequestMessage,
   isBridgeHelloMessage,
   verifyBridgeProof,
   type AgentExecuteMessage,
   type AgentCaptureMessage,
   type AgentDiagnosticsMessage,
   type AgentFeedbackMessage,
+  type AgentToolRequestMessage,
+  type AgentToolResultMessage,
 } from "./bridgeProtocol"
 import { debounce } from "@/utils/throttle"
 import { viewportCapture } from "@/utils/frameCapture"
 import { parseDiagnosticErrors } from "@/utils/diagnosticParser"
 import { loadAdapter } from "@/adapters/activeAdapter"
+import type { RenderAdapter } from "@/adapters/types"
+import { isAiEditLocked } from "@/core/ai/tools/checkpointManager"
+import { normalizeUniformValue } from "@/core/ai/tools/schemas"
 
 const BRIDGE_URL = "ws://localhost:8642"
 const RECONNECT_BASE_DELAY = 1000
@@ -33,6 +39,8 @@ function randomNonce(): string {
 let ws: WebSocket | null = null
 let reconnectAttempts = 0
 let reconnectTimeout: ReturnType<typeof setTimeout> | null = null
+let activeTrustTimer: ReturnType<typeof setTimeout> | null = null
+let markIntentionalDisconnect: (() => void) | null = null
 let isConnecting = false
 let cachedToken: string | null = null
 
@@ -215,6 +223,15 @@ export function compileAndAwait(start: () => void, timeoutMs = COMPILE_TIMEOUT_M
   })
 }
 
+async function waitForAdapterReady(adapter: RenderAdapter, timeoutMs = 2000): Promise<void> {
+  const isInitialized = () => (adapter as unknown as { initialized?: boolean }).initialized
+  if (isInitialized() !== false) return
+  const deadline = Date.now() + timeoutMs
+  while (isInitialized() === false && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 16))
+  }
+}
+
 /**
  * Execute shader execution request, trigger compile & optional frame capture.
  * Can be called either via WebSocket bridge or directly in-app by the Copilot.
@@ -225,36 +242,47 @@ export async function executeShaderLocally(
   const startTime = performance.now()
   const store = useProjectStore.getState()
 
+  // Snapshot prior state so unverified compiles or dry-runs never leave corrupted state behind.
+  const prior = {
+    activeBackend: store.activeBackend,
+    activeEditorTab: store.activeEditorTab,
+    wgslSource: store.wgslSource,
+    glslSource: store.glslSource,
+    shaderSource: store.shaderSource,
+    uniformValues: { ...store.uniformValues },
+    lastCompileError: store.lastCompileError,
+    hasUnsavedChanges: store.hasUnsavedChanges,
+  }
+
   // 1. Switch backend if requested (always compare against fresh state, never a captured snapshot)
   if (params.backend && params.backend !== useProjectStore.getState().activeBackend) {
     store.setActiveBackend(params.backend)
-    // Small delay to let the Viewport swap adapters
-    await new Promise((r) => setTimeout(r, 60))
   }
 
-  // 2. Apply uniforms if provided
+  // 2. Load the live adapter and wait for initialization/mount readiness
+  const adapter = await loadAdapter(useProjectStore.getState().activeBackend)
+  await waitForAdapterReady(adapter)
+
+  // 3. Apply uniforms if provided (supports both { type, value } objects and raw primitives)
   if (params.uniforms) {
     for (const [name, val] of Object.entries(params.uniforms)) {
-      if (typeof val === "number") {
-        store.setUniformValue(name, { type: "float", value: val })
-      } else if (Array.isArray(val)) {
-        const type = val.length === 2 ? "vec2" : val.length === 3 ? "vec3" : "vec4"
-        store.setUniformValue(name, { type, value: val })
-      } else if (typeof val === "boolean") {
-        store.setUniformValue(name, { type: "bool", value: val })
+      const formattedVal = normalizeUniformValue(val) as UniformValue | null
+      if (!formattedVal) continue
+      store.setUniformValue(name, formattedVal)
+      if (typeof adapter.updateUniform === "function") {
+        adapter.updateUniform(name, formattedVal)
       }
     }
   }
 
-  // 3. Update source, then run ONE compile on the live adapter (the Viewport's own instance) and await its real
+  // 4. Update source, then run ONE compile on the live adapter (the Viewport's own instance) and await its real
   //    result. No triggerRecompile(): the Viewport would compile a second time.
   store.setShaderSource(params.source)
-  const adapter = await loadAdapter(useProjectStore.getState().activeBackend)
   const outcome = await compileAndAwait(() => adapter.recompileShader(params.source))
   const errors = parseDiagnosticErrors(outcome.error)
   const status: AgentFeedbackMessage["status"] = outcome.timedOut ? "unverified" : errors.length === 0 ? "success" : "error"
 
-  // 6. Capture frame if requested
+  // 5. Capture frame before any dry-run restore so screenshots reflect the tested shader.
   let screenshotBase64: string | null = null
   if (params.captureSnapshot !== false) {
     screenshotBase64 = await viewportCapture.captureFrameBase64(params.snapshotOptions)
@@ -262,13 +290,45 @@ export async function executeShaderLocally(
 
   const perf = viewportCapture.getPerfMetrics()
   const activeUniforms = useProjectStore.getState().parsedUniforms.map((u) => u.name)
+  const executedBackend = useProjectStore.getState().activeBackend
+
+  // 6. Restore prior state when compilation timed out (unverified) or on dry-run execution.
+  if (status === "unverified" || Boolean(params.dryRun)) {
+    ;(adapter as { resetUniformCache?: () => void }).resetUniformCache?.()
+    useProjectStore.setState({
+      activeBackend: prior.activeBackend,
+      activeEditorTab: prior.activeEditorTab,
+      wgslSource: prior.wgslSource,
+      glslSource: prior.glslSource,
+      shaderSource: prior.shaderSource,
+      uniformValues: prior.uniformValues,
+      hasUnsavedChanges: prior.hasUnsavedChanges,
+      lastCompileError: prior.lastCompileError,
+    })
+    if (status !== "unverified") {
+      const priorAdapter = await loadAdapter(prior.activeBackend)
+      if ((priorAdapter as unknown as { initialized?: boolean }).initialized !== false) {
+        ;(priorAdapter as { resetUniformCache?: () => void }).resetUniformCache?.()
+        if (typeof priorAdapter.updateUniform === "function") {
+          for (const [name, val] of Object.entries(prior.uniformValues)) {
+            priorAdapter.updateUniform(name, val)
+          }
+        }
+        if (prior.shaderSource) {
+          priorAdapter.recompileShader(prior.shaderSource)
+        }
+        useProjectStore.setState({ lastCompileError: prior.lastCompileError })
+      }
+    }
+  }
+
   const executionTimeMs = Math.round(performance.now() - startTime)
 
   return {
     type: "agent:feedback",
     id: params.id,
     status,
-    backend: useProjectStore.getState().activeBackend,
+    backend: executedBackend,
     errors,
     screenshotBase64,
     perf,
@@ -316,6 +376,34 @@ function handleAgentDiagnostics(msg: AgentDiagnosticsMessage) {
   sendAgentFeedback(feedback)
 }
 
+async function handleAgentToolRequest(msg: AgentToolRequestMessage) {
+  let result: AgentToolResultMessage["result"]
+  try {
+    const { executeUnifiedTool } = await import("@/core/ai/tools/executor")
+    result = await executeUnifiedTool(
+      { id: msg.id, name: msg.name, arguments: msg.arguments || {} },
+      { source: "mcp" }
+    )
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    result = {
+      toolCallId: msg.id,
+      name: msg.name,
+      status: "error",
+      summary: `Tool execution failed: ${message}`,
+      error: message,
+    }
+  }
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    const reply: AgentToolResultMessage = {
+      type: "agent:tool_result",
+      id: msg.id,
+      result,
+    }
+    ws.send(JSON.stringify(reply))
+  }
+}
+
 export function connect(tokenOverride?: string) {
   if (tokenOverride !== undefined) {
     setBridgeToken(tokenOverride)
@@ -332,14 +420,24 @@ export function connect(tokenOverride?: string) {
     let settleTrust: (ok: boolean) => void = () => {}
     const trusted = new Promise<boolean>((r) => { settleTrust = r })
     const trustTimer = setTimeout(() => settleTrust(false), HANDSHAKE_TIMEOUT_MS)
+    activeTrustTimer = trustTimer
+    let sockClosed = false
+    let intentionallyClosed = false
+    markIntentionalDisconnect = () => {
+      intentionallyClosed = true
+      sockClosed = true
+    }
 
     // The token never goes in the URL: it is sent in-band only after the server's hello proof verifies.
     const sock = new WebSocket(nonce ? `${baseUrl}?nonce=${nonce}` : baseUrl)
     ws = sock
     void trusted.then((ok) => {
       clearTimeout(trustTimer)
-      if (!ok) {
+      if (activeTrustTimer === trustTimer) activeTrustTimer = null
+      if (!ok && !sockClosed) {
         console.warn("[BridgeClient] Server did not prove it knows the bridge token; closing and ignoring its messages")
+        setBridgeToken(null)
+        setAuthFailed(true)
         sock.close(UNTRUSTED_SERVER_CLOSE)
       }
     })
@@ -361,6 +459,7 @@ export function connect(tokenOverride?: string) {
         }
         if (!nonce || !(await trusted)) return // unverified server: drop everything
         if (isBridgeFileMessage(data)) {
+          if (isAiEditLocked()) return
           const store = useProjectStore.getState()
           store.setShaderSource(data.content)
           store.setActiveShaderPath(data.path)
@@ -375,25 +474,38 @@ export function connect(tokenOverride?: string) {
           await handleAgentCapture(data)
         } else if (isAgentDiagnosticsMessage(data)) {
           handleAgentDiagnostics(data)
+        } else if (isAgentToolRequestMessage(data)) {
+          await handleAgentToolRequest(data)
         }
       } catch {
         /* ignore parse errors */
       }
     }
     ws.onclose = (event) => {
+      sockClosed = true
       isConnecting = false
       clearTimeout(trustTimer)
+      if (activeTrustTimer === trustTimer) activeTrustTimer = null
       settleTrust(false)
-      if (ws === sock) ws = null
+      if (ws === sock) {
+        ws = null
+        markIntentionalDisconnect = null
+      }
       useFileSystemStore.getState().setBridgeConnected(false)
       const currentMode = useFileSystemStore.getState().syncMode
       if (currentMode === "bridge") useFileSystemStore.getState().setSyncMode("local")
+      if (intentionallyClosed) return
       if (event && event.code === 4401) {
         console.warn("[BridgeClient] Unauthorized: Bridge rejected WebSocket connection with code 4401")
         setAuthFailed(true)
         return // no retry loop: the user must supply a token (SyncStatusBanner)
       }
-      if (event && event.code === UNTRUSTED_SERVER_CLOSE) return // impostor / pre-handshake bridge: do not retry-loop against it
+      if (event && event.code === UNTRUSTED_SERVER_CLOSE) {
+        console.warn("[BridgeClient] Server failed trust verification (4403); clearing stale token")
+        setBridgeToken(null)
+        setAuthFailed(true)
+        return // impostor / restarted bridge: do not retry-loop against it
+      }
       scheduleReconnect()
     }
     ws.onerror = () => {
@@ -419,11 +531,19 @@ export function disconnect() {
     clearTimeout(reconnectTimeout)
     reconnectTimeout = null
   }
+  if (activeTrustTimer) {
+    clearTimeout(activeTrustTimer)
+    activeTrustTimer = null
+  }
+  markIntentionalDisconnect?.()
+  markIntentionalDisconnect = null
   if (ws) {
-    ws.close()
+    const currentWs = ws
     ws = null
+    currentWs.close()
   }
   isConnecting = false
+  setAuthFailed(false)
   useFileSystemStore.getState().setBridgeConnected(false)
   const currentMode = useFileSystemStore.getState().syncMode
   if (currentMode === "bridge") useFileSystemStore.getState().setSyncMode("local")

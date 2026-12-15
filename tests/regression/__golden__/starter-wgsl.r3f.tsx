@@ -1,5 +1,6 @@
+import { useRef } from 'react';
 import * as THREE from 'three';
-import { extend } from '@react-three/fiber';
+import { extend, useFrame, useThree } from '@react-three/fiber';
 import { shaderMaterial } from '@react-three/drei';
 
 export const CustomShaderMaterial = shaderMaterial(
@@ -36,8 +37,8 @@ export const CustomShaderMaterial = shaderMaterial(
     uniform float u_audio_treble;
     uniform float u_audio_beat;
     
-    smooth in vec3 v_world_pos;
-    smooth in vec2 v_uv;
+    varying vec3 v_world_pos;
+    varying vec2 v_uv;
     
     vec3 palette(float t) {
         vec3 a = vec3(0.5, 0.5, 0.5);
@@ -94,9 +95,18 @@ export const CustomShaderMaterial = shaderMaterial(
 
 extend({ CustomShaderMaterial });
 
-export const StorybookPreview = () => (
-  <mesh>
-    <torusKnotGeometry args={[0.8, 0.25, 100, 16]} />
-    <CustomShaderMaterial />
-  </mesh>
-);
+export const StorybookPreview = () => {
+  const materialRef = useRef<any>(null);
+  const { size } = useThree();
+  useFrame((_, delta) => {
+    if (!materialRef.current) return;
+    materialRef.current.u_time += delta;
+    materialRef.current.u_resolution?.set(size.width, size.height);
+  });
+  return (
+    <mesh>
+      <torusKnotGeometry args={[0.8, 0.25, 100, 16]} />
+      <CustomShaderMaterial ref={materialRef} />
+    </mesh>
+  );
+};

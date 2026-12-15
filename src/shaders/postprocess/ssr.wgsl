@@ -35,13 +35,13 @@ fn vertex_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 
 @fragment
 fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
-  let baseColor = textureSample(u_texture, u_sampler, texCoord);
-  let depth = textureSample(u_depthTexture, u_sampler, texCoord).r;
+  let baseColor = textureSampleLevel(u_texture, u_sampler, texCoord, 0.0);
+  let depth = textureSampleLevel(u_depthTexture, u_sampler, texCoord, 0.0).r;
   if (depth >= 1.0) {
     return baseColor;
   }
 
-  let normRough = textureSample(u_normalTexture, u_sampler, texCoord);
+  let normRough = textureSampleLevel(u_normalTexture, u_sampler, texCoord, 0.0);
   let roughness = normRough.a;
   if (roughness > 0.6) {
     return baseColor;
@@ -51,8 +51,9 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
   let viewDir = normalize(vec3<f32>(texCoord.x * 2.0 - 1.0, (1.0 - texCoord.y) * 2.0 - 1.0, 1.0));
   let reflectDir = normalize(reflect(viewDir, normal));
 
+  let texDims = vec2<f32>(textureDimensions(u_texture));
   let steps = i32(clamp(params.maxSteps, 16.0, 128.0));
-  var stepSize: f32 = 0.01;
+  let stepSize: f32 = max(1.0 / max(texDims.x, texDims.y), 0.01);
   var currentUV = texCoord;
   var hit = false;
   var hitUV = texCoord;
@@ -63,7 +64,7 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
       break;
     }
 
-    let sampledDepth = textureSample(u_depthTexture, u_sampler, currentUV).r;
+    let sampledDepth = textureSampleLevel(u_depthTexture, u_sampler, currentUV, 0.0).r;
     let expectedDepth = depth + reflectDir.z * f32(i) * stepSize;
     let diff = expectedDepth - sampledDepth;
 
@@ -74,12 +75,12 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
     }
   }
 
+  let reflectedColor = textureSampleLevel(u_texture, u_sampler, clamp(hitUV, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
   if (hit) {
     let edgeFade = smoothstep(vec2<f32>(0.0), vec2<f32>(0.1), hitUV) * smoothstep(vec2<f32>(0.0), vec2<f32>(0.1), 1.0 - hitUV);
     let vignette = edgeFade.x * edgeFade.y;
     let confidence = pow(vignette, params.falloff) * (1.0 - roughness / 0.6);
 
-    let reflectedColor = textureSample(u_texture, u_sampler, hitUV);
     let blended = mix(baseColor.rgb, reflectedColor.rgb, confidence * (1.0 - params.iblBlend));
     return vec4<f32>(blended, baseColor.a);
   }

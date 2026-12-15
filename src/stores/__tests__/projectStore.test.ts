@@ -1,5 +1,30 @@
-import { describe, it, expect, beforeEach } from "vitest"
-import { useProjectStore } from "../projectStore"
+import { describe, it, expect, beforeEach, vi } from "vitest"
+
+const mockAudioEngine = vi.hoisted(() => ({
+  getIsPlaying: vi.fn(() => false),
+  pause: vi.fn(),
+}))
+
+const mockResetCachedAdapterUniforms = vi.hoisted(() => vi.fn())
+
+vi.mock("@/audio/audioRegistry", () => ({
+  getAudioEngine: () => mockAudioEngine,
+}))
+
+vi.mock("@/adapters/activeAdapter", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/adapters/activeAdapter")>()
+  return {
+    ...actual,
+    resetCachedAdapterUniforms: () => {
+      mockResetCachedAdapterUniforms()
+      ;(actual as { resetCachedAdapterUniforms?: () => void }).resetCachedAdapterUniforms?.()
+    },
+  }
+})
+
+import { useProjectStore, applyShaderFileToStore, detectShaderFileTarget } from "../projectStore"
+import { useFileSystemStore } from "../fileSystemStore"
+import { pollFolderOnce } from "@/services/folderSync"
 
 describe("Project Store Persistence & Default Merging", () => {
   beforeEach(() => {
@@ -186,7 +211,7 @@ describe("projectStore: per-backend shader sources", () => {
 
 // fleet(w2-a-state): debounce cancel/flush
 import { debounce } from "@/utils/throttle"
-import { vi, afterEach } from "vitest"
+import { afterEach } from "vitest"
 
 describe("debounce cancel / flush", () => {
   afterEach(() => vi.useRealTimers())
@@ -389,5 +414,157 @@ describe("render queue publication without NodeGraph mounted", () => {
     expect(useProjectStore.getState().renderQueue).not.toBeNull()
     useProjectStore.getState().resetProject()
     expect(useProjectStore.getState().renderQueue).toBeNull()
+  })
+})
+
+describe("projectStore: session cleanup, tab normalization, createdAt preservation, and extension routing", () => {
+  beforeEach(() => {
+    mockAudioEngine.getIsPlaying.mockReset().mockReturnValue(false)
+    mockAudioEngine.pause.mockReset()
+    mockResetCachedAdapterUniforms.mockReset()
+    useProjectStore.getState().resetProject()
+    useFileSystemStore.setState({ syncMode: "local", activeFilePath: null, fileHandles: new Map() })
+  })
+
+  it("loadProjectData, resetProject, and loadStarterScene clear transient state, stop active audio, normalize activeEditorTab, and reset adapter uniform caches", () => {
+    mockAudioEngine.getIsPlaying.mockReturnValue(true)
+    useProjectStore.setState({
+      activeBackend: "webgpu",
+      activeEditorTab: "compute",
+      activeShaderPath: "old/file.wgsl",
+      textureResources: [{ id: "t1", name: "tex", src: "data:image/png;base64,AA" }],
+      lastCompileError: "old error",
+      isAudioPlaying: true,
+    })
+    useProjectStore.getState().setParsedUniforms([{ name: "u_old", type: "f32", kind: "scalar" }])
+
+    mockResetCachedAdapterUniforms.mockClear()
+    mockAudioEngine.pause.mockClear()
+
+    useProjectStore.getState().loadProjectData({
+      name: "GL Project",
+      version: "1.0",
+      backend: "webgl2",
+      graphNodes: [],
+      graphEdges: [],
+      uniformValues: {},
+      graphUniforms: [],
+      shaderSources: { glsl: "void main(){}" },
+      createdAt: 1700000001234,
+      updatedAt: 1700000009999,
+    })
+
+    let st = useProjectStore.getState()
+    expect(st.activeShaderPath).toBeNull()
+    expect(st.textureResources).toEqual([])
+    expect(st.lastCompileError).toBeNull()
+    expect(st.parsedUniforms).toEqual([])
+    expect(st.activeEditorTab).toBe("fragment")
+    expect(st.isAudioPlaying).toBe(false)
+    expect(mockAudioEngine.pause).toHaveBeenCalledTimes(1)
+    expect(mockResetCachedAdapterUniforms).toHaveBeenCalledTimes(1)
+    expect(st.exportProjectData().createdAt).toBe(1700000001234)
+
+    // Switch to vertex tab on webgl2, then loadStarterScene / resetProject on webgpu
+    useProjectStore.getState().setActiveBackend("webgpu")
+    expect(useProjectStore.getState().activeEditorTab).toBe("render")
+
+    useProjectStore.setState({
+      activeShaderPath: "dirty/path.wgsl",
+      textureResources: [{ id: "t2", name: "t", src: "blob:x" }],
+      lastCompileError: "err",
+      isAudioPlaying: true,
+    })
+    useProjectStore.getState().loadStarterScene()
+    st = useProjectStore.getState()
+    expect(st.activeShaderPath).toBeNull()
+    expect(st.textureResources).toEqual([])
+    expect(st.lastCompileError).toBeNull()
+    expect(st.isAudioPlaying).toBe(false)
+    expect(mockAudioEngine.pause).toHaveBeenCalledTimes(2)
+    expect(mockResetCachedAdapterUniforms).toHaveBeenCalledTimes(2)
+
+    useProjectStore.setState({
+      activeShaderPath: "dirty/path2.wgsl",
+      textureResources: [{ id: "t3", name: "t", src: "blob:y" }],
+      lastCompileError: "err2",
+      isAudioPlaying: true,
+    })
+    useProjectStore.getState().resetProject()
+    st = useProjectStore.getState()
+    expect(st.activeShaderPath).toBeNull()
+    expect(st.textureResources).toEqual([])
+    expect(st.lastCompileError).toBeNull()
+    expect(st.isAudioPlaying).toBe(false)
+    expect(mockAudioEngine.pause).toHaveBeenCalledTimes(3)
+    expect(mockResetCachedAdapterUniforms).toHaveBeenCalledTimes(3)
+  })
+
+  it("detectShaderFileTarget and applyShaderFileToStore route .wgsl, .compute.wgsl, .glsl/.frag, and .vert accurately", () => {
+    expect(detectShaderFileTarget("fx.compute.wgsl")?.kind).toBe("compute")
+    expect(detectShaderFileTarget("fx.wgsl")?.language).toBe("wgsl")
+    expect(detectShaderFileTarget("fx.frag")?.language).toBe("glsl")
+    expect(detectShaderFileTarget("fx.vert")?.kind).toBe("vertex")
+
+    useProjectStore.getState().setActiveBackend("webgpu")
+    applyShaderFileToStore("scene.frag", "void main(){}", { switchBackend: true, switchTab: true })
+    expect(useProjectStore.getState().activeBackend).toBe("webgl2")
+    expect(useProjectStore.getState().glslSource).toBe("void main(){}")
+    expect(useProjectStore.getState().activeEditorTab).toBe("fragment")
+
+    applyShaderFileToStore("mesh.vert", "void main(){ /* vert */ }", { switchBackend: true, switchTab: true })
+    expect(useProjectStore.getState().vertexShaderSource).toBe("void main(){ /* vert */ }")
+    expect(useProjectStore.getState().activeEditorTab).toBe("vertex")
+
+    applyShaderFileToStore("pass.wgsl", "@fragment fn fs() {}", { switchBackend: true, switchTab: true })
+    expect(useProjectStore.getState().activeBackend).toBe("webgpu")
+    expect(useProjectStore.getState().wgslSource).toBe("@fragment fn fs() {}")
+    expect(useProjectStore.getState().activeEditorTab).toBe("render")
+
+    applyShaderFileToStore("sim.compute.wgsl", "@compute fn cs() {}", { switchBackend: true, switchTab: true })
+    expect(useProjectStore.getState().computeShaderSource).toBe("@compute fn cs() {}")
+    expect(useProjectStore.getState().activeEditorTab).toBe("compute")
+  })
+
+  it("pollFolderOnce re-verifies syncMode/fileHandles after awaits and targets the matching stage/backend by extension", async () => {
+    useProjectStore.getState().setActiveBackend("webgpu")
+    useProjectStore.getState().setShaderSource("initial wgsl", "wgsl")
+    useProjectStore.getState().setShaderSource("initial glsl", "glsl")
+
+    // 1. Mid-await disconnect aborts mutation cleanly
+    let resolveText!: (v: string) => void
+    const disconnectingHandle = {
+      getFile: async () => ({
+        lastModified: 99,
+        text: () => new Promise<string>((r) => { resolveText = r }),
+      }),
+    } as unknown as FileSystemFileHandle
+
+    useFileSystemStore.setState({
+      syncMode: "folder",
+      activeFilePath: "shader.wgsl",
+      fileHandles: new Map([["shader.wgsl", { handle: disconnectingHandle, lastModified: 1, path: "shader.wgsl" }]]),
+    })
+
+    const pollPromise = pollFolderOnce()
+    await vi.waitFor(() => expect(typeof resolveText).toBe("function"))
+    useFileSystemStore.getState().setSyncMode("local")
+    useFileSystemStore.getState().clearFileHandles()
+    resolveText("stale write after disconnect")
+    await pollPromise
+    expect(useProjectStore.getState().wgslSource).toBe("initial wgsl")
+
+    // 2. .frag file updates glslSource without clobbering wgslSource while activeBackend is webgpu
+    const fragHandle = {
+      getFile: async () => ({ lastModified: 50, text: async () => "updated glsl" }),
+    } as unknown as FileSystemFileHandle
+    useFileSystemStore.setState({
+      syncMode: "folder",
+      activeFilePath: "effect.frag",
+      fileHandles: new Map([["effect.frag", { handle: fragHandle, lastModified: 10, path: "effect.frag" }]]),
+    })
+    await pollFolderOnce()
+    expect(useProjectStore.getState().glslSource).toBe("updated glsl")
+    expect(useProjectStore.getState().wgslSource).toBe("initial wgsl")
   })
 })

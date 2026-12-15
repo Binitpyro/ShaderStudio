@@ -1,7 +1,12 @@
-import { describe, it, expect } from "vitest"
+import { describe, it, expect, beforeAll } from "vitest"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { initSync, transpile_wgsl_wasm } from "@/wasm/pkg/shaderstudio_wasm"
 import {
   evaluateSdfPrimitive,
   DEFAULT_PRIMITIVE_PARAMS,
+  GLSL_SDF_PRIMITIVES_LIB,
+  WGSL_SDF_PRIMITIVES_LIB,
   type SdfPrimitiveParams,
 } from "../sdfPrimitives"
 import {
@@ -9,6 +14,8 @@ import {
   smax,
   evaluateBooleanOperator,
   evaluateDomainOperator,
+  GLSL_SDF_OPERATORS_LIB,
+  WGSL_SDF_OPERATORS_LIB,
 } from "../sdfOperators"
 import {
   compileSdfToGlsl,
@@ -17,6 +24,10 @@ import {
   sdfUniformName,
   type SdfTreeNode,
 } from "../sdfCompiler"
+
+beforeAll(() => {
+  initSync({ module: readFileSync(resolve(process.cwd(), "src/wasm/pkg/shaderstudio_wasm_bg.wasm")) })
+})
 
 describe("Visual Raymarching & SDF Core Math", () => {
   describe("SDF Primitives", () => {
@@ -162,12 +173,109 @@ describe("Visual Raymarching & SDF Core Math", () => {
       expect(glsl).toContain("fragColor =")
     })
 
-    it("corrects ray direction for aspect ratio on both backends", () => {
+    it("unifies [-1, 1] min-dimension aspect UV scaling across both GLSL and WGSL", () => {
       const wgsl = compileSdfToWgsl(sceneTree)
-      expect(wgsl).toContain("uniforms.resolution.x / max(uniforms.resolution.y")
-      expect(wgsl).toMatch(/let uv = \(input\.uv - 0\.5\) \* 2\.0 \* vec2f\(max\(aspect/)
+      expect(wgsl).toContain("let minDim = max(min(res.x, res.y), 1.0);")
+      expect(wgsl).toContain("let uv = ((input.uv - 0.5) * 2.0 * res) / minDim;")
       const glsl = compileSdfToGlsl(sceneTree)
-      expect(glsl).toMatch(/gl_FragCoord\.xy - 0\.5 \* u_resolution\.xy\) \/ max\(min\(u_resolution\.x, u_resolution\.y\)/)
+      expect(glsl).toContain("vec2 uv = ((gl_FragCoord.xy - 0.5 * u_resolution.xy) * 2.0) / max(min(u_resolution.x, u_resolution.y), 1.0);")
+    })
+
+    it("honors enableSoftShadows and enableAmbientOcclusion flags in GLSL and WGSL", () => {
+      const glslNoFx = compileSdfToGlsl(sceneTree, { enableSoftShadows: false, enableAmbientOcclusion: false })
+      expect(glslNoFx).toContain("float shadow = 1.0;")
+      expect(glslNoFx).toContain("float ao = 1.0;")
+      expect(glslNoFx).not.toContain("float shadow = calcSoftShadow(")
+      expect(glslNoFx).not.toContain("float ao = calcAO(")
+
+      const wgslNoFx = compileSdfToWgsl(sceneTree, { enableSoftShadows: false, enableAmbientOcclusion: false })
+      expect(wgslNoFx).toContain("let shadow = 1.0;")
+      expect(wgslNoFx).toContain("let ao = 1.0;")
+      expect(wgslNoFx).not.toContain("let shadow = calcSoftShadow(")
+      expect(wgslNoFx).not.toContain("let ao = calcAO(")
+    })
+
+    it("deduplicates sanitized SDF uniform prefixes when distinct node IDs collide", () => {
+      const collidingTree: SdfTreeNode = {
+        kind: "operator",
+        id: "op_1",
+        type: "union",
+        params: { type: "union" },
+        children: [
+          { kind: "primitive", id: "node-1", type: "sphere", params: { type: "sphere", offset: [0, 0, 0], radius: 0.5 } },
+          { kind: "primitive", id: "node_1", type: "sphere", params: { type: "sphere", offset: [1, 0, 0], radius: 1.5 } },
+        ],
+      }
+      const uniforms = collectSdfUniforms(collidingTree)
+      expect(uniforms["u_sdf_node_1_radius"]).toBe(0.5)
+      expect(uniforms["u_sdf_node_1_2_radius"]).toBe(1.5)
+      const wgsl = compileSdfToWgsl(collidingTree)
+      expect(wgsl).toContain("u_sdf_node_1_radius: f32,")
+      expect(wgsl).toContain("u_sdf_node_1_2_radius: f32,")
+    })
+
+    it("guards zero smoothness, repetition spacing, capsule length, and plane normal against NaN/Inf", () => {
+      const repZero = evaluateDomainOperator("repetition", [1, 2, 3], {
+        type: "repetition",
+        repetitionSpacing: [0, 0, 0],
+      })
+      expect(repZero.every(Number.isFinite)).toBe(true)
+      expect(GLSL_SDF_OPERATORS_LIB).toContain("float sk = max(k, 1e-5);")
+      expect(WGSL_SDF_OPERATORS_LIB).toContain("let sk = max(k, 1e-5);")
+      expect(GLSL_SDF_OPERATORS_LIB).toContain("vec3 sc = max(c, vec3(1e-5));")
+      expect(WGSL_SDF_OPERATORS_LIB).toContain("let sc = max(c, vec3f(1e-5));")
+      expect(GLSL_SDF_PRIMITIVES_LIB).toContain("max(dot(ba, ba), 1e-8)")
+      expect(WGSL_SDF_PRIMITIVES_LIB).toContain("max(dot(ba, ba), 1e-8)")
+      expect(GLSL_SDF_PRIMITIVES_LIB).toContain("nLen > 1e-6")
+      expect(WGSL_SDF_PRIMITIVES_LIB).toContain("nLen > 1e-6")
+    })
+
+    it("compiles complete SDF WGSL scene (all primitives + operators) cleanly through Naga", () => {
+      const fullTree: SdfTreeNode = {
+        kind: "operator",
+        id: "twist_root",
+        type: "twist",
+        params: { type: "twist", twistRate: 0.4 },
+        children: [
+          {
+            kind: "operator",
+            id: "rep_branch",
+            type: "repetition",
+            params: { type: "repetition", repetitionSpacing: [4, 4, 4] },
+            children: [
+              {
+                kind: "operator",
+                id: "sub_branch",
+                type: "smooth_subtraction",
+                params: { type: "smooth_subtraction", smoothness: 0.15 },
+                children: [
+                  { kind: "primitive", id: "cap_1", type: "capsule", params: DEFAULT_PRIMITIVE_PARAMS.capsule },
+                  {
+                    kind: "operator",
+                    id: "int_branch",
+                    type: "smooth_intersection",
+                    params: { type: "smooth_intersection", smoothness: 0.1 },
+                    children: [
+                      { kind: "primitive", id: "box_1", type: "box", params: DEFAULT_PRIMITIVE_PARAMS.box },
+                      { kind: "primitive", id: "cyl_1", type: "cylinder", params: DEFAULT_PRIMITIVE_PARAMS.cylinder },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      const wgsl = compileSdfToWgsl(fullTree)
+      const naga = transpile_wgsl_wasm(wgsl, "glsl", "fragment") as { code?: string; error?: string } | Map<string, string>
+      const err = naga instanceof Map ? naga.get("error") : naga?.error
+      const glslOut = naga instanceof Map ? naga.get("code") : naga?.code
+      expect(err).toBeUndefined()
+      expect(glslOut).toBeDefined()
+      expect(glslOut).toContain("void main()")
+      expect(glslOut).toContain("sdCapsule")
+      expect(glslOut).toContain("opTwist")
+      expect(glslOut).toContain("opRepetition")
     })
 
     it("compiles SDF scene tree into complete WGSL raymarching shader", () => {

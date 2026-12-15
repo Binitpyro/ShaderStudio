@@ -1738,6 +1738,58 @@ describe("Milestone 5 Challenger 2: Adversarial Stress Suite (Parameters & Edito
       expect(useProjectStore.getState().variations[0].name).toBe("Recovered Preset")
     })
   })
+
+  describe("Suite 6: ComputeSimulationSection Sync with Graph Node & RenderQueue", () => {
+    it("reads initial params from active ComputeNode and syncs updates to _graphNodes, renderQueue, and WebGPU adapter", () => {
+      const gpuComputeSpy = vi.spyOn(webgpuAdapter, "updateComputeUniform")
+
+      useProjectStore.setState({
+        selectedNodeId: "compute-1",
+        _graphNodes: [
+          {
+            id: "compute-1",
+            type: "compute",
+            position: { x: 0, y: 0 },
+            data: {
+              type: "compute",
+              preset: "curl_noise",
+              particleCount: 50000,
+              params: { speed: 1.75, damping: 0.96, strength: 2.25, noiseScale: 1.0, pointSize: 6.5, blendMode: 0.0 },
+            },
+          } as any,
+        ],
+        renderQueue: [
+          {
+            type: "compute",
+            id: "compute-1",
+            preset: "curl_noise",
+            particleCount: 50000,
+            params: { speed: 1.75, damping: 0.96, strength: 2.25, noiseScale: 1.0, pointSize: 6.5, blendMode: 0.0 },
+          } as any,
+        ],
+      })
+
+      const vdom = renderAndCaptureVDOM(ComputeSimulationSection)
+      const speedField = findVDOMNode(vdom, (n) => n?.props?.["aria-label"] === "Simulation Speed")
+      const blendSwitch = findVDOMNode(vdom, (n) => n?.props?.["aria-label"] === "Additive blend")
+      expect(speedField?.props?.value).toBe("1.75")
+      expect(blendSwitch?.props?.checked).toBe(false)
+
+      speedField.props.onKeyDown({ key: "ArrowUp", preventDefault: () => {} })
+      blendSwitch.props.onCheckedChange(true)
+
+      const updatedNode = useProjectStore.getState()._graphNodes.find((n) => n.id === "compute-1")
+      expect((updatedNode?.data as any)?.params?.speed).toBe(1.8)
+      expect((updatedNode?.data as any)?.params?.blendMode).toBe(1.0)
+
+      const updatedStep = useProjectStore.getState().renderQueue?.find((s) => s.type === "compute") as any
+      expect(updatedStep?.params?.speed).toBe(1.8)
+      expect(updatedStep?.params?.blendMode).toBe(1.0)
+
+      expect(gpuComputeSpy).toHaveBeenCalledWith("speed", 1.8)
+      expect(gpuComputeSpy).toHaveBeenCalledWith("blendMode", 1.0)
+    })
+  })
 })
 })
 

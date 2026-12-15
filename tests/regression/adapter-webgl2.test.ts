@@ -141,4 +141,139 @@ describe("WebGL2 adapter (fleet w3)", () => {
     adapter.renderFrame(1000, 0) // delta is irrelevant
     expect(mvp()).toEqual(at1s)
   })
+
+  it("uploads u_color cleanly for both FLOAT_VEC4 and FLOAT_VEC3 without dropping alpha or throwing", () => {
+    const origCreateProgram = gl.createProgram.bind(gl)
+    let colorType = 0x8b52 // FLOAT_VEC4
+    vi.spyOn(gl, "createProgram").mockImplementation(() => {
+      const p = origCreateProgram()
+      p.activeUniforms = [
+        { name: "u_mvp", size: 1, type: 0x8b5c },
+        { name: "u_color", size: 1, type: colorType },
+        { name: "u_time", size: 1, type: 0x1406 },
+      ]
+      return p
+    })
+    const u4Calls: Array<{ name: string | undefined; data: number[] }> = []
+    const u3Calls: Array<{ name: string | undefined; data: number[] }> = []
+    const origU4 = gl.uniform4fv.bind(gl)
+    const origU3 = gl.uniform3fv.bind(gl)
+    const u4Spy = vi.spyOn(gl, "uniform4fv").mockImplementation((loc: any, v: any) => {
+      u4Calls.push({ name: loc?.name, data: Array.from(v as ArrayLike<number>) })
+      origU4(loc, v)
+    })
+    const u3Spy = vi.spyOn(gl, "uniform3fv").mockImplementation((loc: any, v: any) => {
+      u3Calls.push({ name: loc?.name, data: Array.from(v as ArrayLike<number>) })
+      origU3(loc, v)
+    })
+
+    adapter.recompileShader("#version 300 es\nprecision highp float;\nuniform vec4 u_color;\nout vec4 fragColor;\nvoid main(){ fragColor = u_color; }")
+    adapter.updateUniform("u_color", { type: "color", value: [0.2, 0.4, 0.6] } as any)
+    adapter.renderFrame(0, 16)
+    const colorCall4 = u4Calls.filter((c) => c.name === "u_color").at(-1)
+    expect(colorCall4).toBeDefined()
+    expect(colorCall4!.data.map((v) => Math.round(v * 100) / 100)).toEqual([0.2, 0.4, 0.6, 1])
+    expect(gl.uniformValues.get("u_color").map((v: number) => Math.round(v * 100) / 100)).toEqual([0.2, 0.4, 0.6, 1])
+    expect(a().authoritativeUniforms.has("u_color")).toBe(true)
+
+    colorType = 0x8b51 // FLOAT_VEC3
+    u4Calls.length = 0
+    u3Calls.length = 0
+    u4Spy.mockClear()
+    u3Spy.mockClear()
+    adapter.recompileShader("#version 300 es\nprecision highp float;\nuniform vec3 u_color;\nout vec4 fragColor;\nvoid main(){ fragColor = vec4(u_color, 1.0); }")
+    adapter.updateUniform("u_color", { type: "color", value: [0.25, 0.5, 0.75, 0.5] } as any)
+    adapter.renderFrame(16, 16)
+    const colorCall3 = u3Calls.filter((c) => c.name === "u_color").at(-1)
+    expect(colorCall3).toBeDefined()
+    expect(colorCall3!.data.map((v) => Math.round(v * 100) / 100)).toEqual([0.25, 0.5, 0.75])
+    expect(u4Calls.filter((c) => c.name === "u_color")).toHaveLength(0)
+  })
+
+  it("assigns sequential texture units to boundTextureList and queueTextures without TEXTURE0 collision", async () => {
+    useProjectStore.setState({
+      textureResources: [
+        { id: "t1", name: "t1", src: "blob:t1" },
+        { id: "t2", name: "t2", src: "blob:t2" },
+      ],
+    })
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob(["x"]) })))
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 2, height: 2, close() {} })))
+
+    const origCreateProgram = gl.createProgram.bind(gl)
+    vi.spyOn(gl, "createProgram").mockImplementation(() => {
+      const p = origCreateProgram()
+      p.activeUniforms = [
+        { name: "u_mvp", size: 1, type: 0x8b5c },
+        { name: "u_color", size: 1, type: 0x8b51 },
+        { name: "u_userTex", size: 1, type: 0x8b5e },
+      ]
+      return p
+    })
+    adapter.recompileShader("#version 300 es\nprecision highp float;\nuniform sampler2D u_userTex;\nout vec4 fragColor;\nvoid main(){ fragColor = vec4(1.0); }")
+    adapter.setRenderQueue([
+      { type: "mesh", geometry: "cube" },
+      { type: "material", textureBindings: { u_userTex: "t1" } } as any,
+      { type: "texture", id: "t1", src: "", binding: 0 },
+      { type: "texture", id: "t2", src: "", binding: 0 },
+    ])
+    await flush()
+
+    const activeTexSpy = vi.spyOn(gl, "activeTexture")
+    adapter.renderFrame(0, 16)
+    const unitsUsed = activeTexSpy.mock.calls.map((c) => (c[0] as number) - gl.TEXTURE0)
+    // boundTextureList (unit 0) + 2 queueTextures (units 1, 2) must all be distinct
+    expect(unitsUsed.slice(0, 3)).toEqual([0, 1, 2])
+  })
+
+  it("closes ImageBitmaps immediately in loadTexture and loadCustomEnvironment", async () => {
+    const closeSpy = vi.fn()
+    useProjectStore.setState({ textureResources: [{ id: "t1", name: "t1", src: "blob:t1" }] })
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob(["x"]) })))
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 2, height: 2, close: closeSpy })))
+
+    adapter.setRenderQueue([
+      { type: "mesh", geometry: "cube" },
+      { type: "texture", id: "t1", src: "", binding: 0 },
+    ])
+    await flush()
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+
+    adapter.updateEnvironment({
+      enabled: true,
+      preset: "custom",
+      intensity: 1,
+      exposure: 1,
+      rotation: 0,
+      showBackground: false,
+      customTextureSrc: "blob:custom-env",
+    })
+    await flush()
+    expect(closeSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it("resetUniformCache clears cached uniform state and dispose resets lastApplied", () => {
+    adapter.updateUniform("u_test", { type: "float", value: 3.14 } as any)
+    expect(a().uniformValues.size).toBeGreaterThan(0)
+    expect(a().authoritativeUniforms.size).toBeGreaterThan(0)
+
+    adapter.resetUniformCache()
+    expect(a().uniformValues.size).toBe(0)
+    expect(a().authoritativeUniforms.size).toBe(0)
+    expect(a().uniformsDirty).toBe(true)
+
+    adapter.applyRenderSettings({
+      shadows: { enabled: true, resolution: 1024, filterMode: "pcf", bias: 0.002, normalBias: 0.02 },
+      ssao: { enabled: false, radius: 0.5, intensity: 1, sampleCount: 16, bias: 0.025 },
+      ssr: { enabled: false, maxSteps: 32, thickness: 0.02, falloff: 0.8, iblBlend: 0.5 },
+      dof: { enabled: false, focalDistance: 4, aperture: 0.05, maxBlur: 8, bokehShape: "circle" },
+      antiAliasing: "none",
+      pipelineMode: "forward",
+      environment: { enabled: false, preset: "studio", intensity: 1, exposure: 1, rotation: 0, showBackground: false },
+      atmosphere: { enabled: false, mode: "procedural", timeOfDay: 12, sunIntensity: 1, turbidity: 2 },
+    } as any)
+    expect(a().lastApplied).not.toBeNull()
+    adapter.dispose()
+    expect(a().lastApplied).toBeNull()
+  })
 })

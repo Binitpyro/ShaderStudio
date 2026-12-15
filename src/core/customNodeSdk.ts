@@ -74,6 +74,9 @@ export function validateCustomNodeManifest(data: unknown): CustomNodeValidationR
     errors.push("Manifest requires a non-empty string 'id' or 'type'.")
   }
   const id = typeof rawId === "string" ? rawId.trim() : ""
+  if (id.length > 0 && !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)) {
+    errors.push(`Manifest 'id' ("${id}") must only contain alphanumeric characters, hyphens, or underscores.`)
+  }
 
   const rawName = obj.name !== undefined && obj.name !== null ? obj.name : obj.title
   if (typeof rawName !== "string" || rawName.trim().length === 0) {
@@ -86,8 +89,10 @@ export function validateCustomNodeManifest(data: unknown): CustomNodeValidationR
   } else {
     for (let i = 0; i < obj.inputs.length; i++) {
       const port = obj.inputs[i]
-      if (!port || typeof port.name !== "string" || !port.type) {
+      if (!port || typeof port.name !== "string" || port.name.trim().length === 0 || !port.type) {
         errors.push(`Input port at index ${i} must have 'name' and 'type'.`)
+      } else if (port.id !== undefined && (typeof port.id !== "string" || !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(port.id))) {
+        errors.push(`Input port at index ${i} has invalid identifier 'id'.`)
       }
     }
   }
@@ -97,8 +102,10 @@ export function validateCustomNodeManifest(data: unknown): CustomNodeValidationR
   } else {
     for (let i = 0; i < obj.outputs.length; i++) {
       const port = obj.outputs[i]
-      if (!port || typeof port.name !== "string" || !port.type) {
+      if (!port || typeof port.name !== "string" || port.name.trim().length === 0 || !port.type) {
         errors.push(`Output port at index ${i} must have 'name' and 'type'.`)
+      } else if (port.id !== undefined && (typeof port.id !== "string" || !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(port.id))) {
+        errors.push(`Output port at index ${i} has invalid identifier 'id'.`)
       }
     }
   }
@@ -114,6 +121,8 @@ export function validateCustomNodeManifest(data: unknown): CustomNodeValidationR
       }
       if (typeof param.name !== "string" || param.name.trim().length === 0) {
         errors.push(`Parameter at index ${i} must have a non-empty string 'name'.`)
+      } else if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(param.name.trim())) {
+        errors.push(`Parameter at index ${i} 'name' ("${param.name}") must be a valid shader identifier.`)
       }
       if (!param.type || typeof param.type !== "string" || param.type.trim().length === 0) {
         errors.push(`Parameter at index ${i} must have a valid 'type'.`)
@@ -121,11 +130,18 @@ export function validateCustomNodeManifest(data: unknown): CustomNodeValidationR
     }
   }
 
+  const glslSnippet = typeof obj.glsl === "string" ? obj.glsl : typeof obj.shader?.glsl === "string" ? obj.shader.glsl : undefined
+  const wgslSnippet = typeof obj.wgsl === "string" ? obj.wgsl : typeof obj.shader?.wgsl === "string" ? obj.shader.wgsl : undefined
+  const unsafeSnippetPattern = /<script\b|javascript:|eval\s*\(|Function\s*\(/i
+  for (const [label, code] of [["glsl", glslSnippet], ["wgsl", wgslSnippet]] as const) {
+    if (code && unsafeSnippetPattern.test(code)) {
+      errors.push(`Manifest '${label}' shader snippet contains disallowed script/evaluation construct.`)
+    }
+  }
+
   const hasShader =
-    Boolean(obj.glsl) ||
-    Boolean(obj.wgsl) ||
-    Boolean(obj.shader?.glsl) ||
-    Boolean(obj.shader?.wgsl) ||
+    Boolean(glslSnippet) ||
+    Boolean(wgslSnippet) ||
     Boolean(obj.customUiComponent) ||
     Boolean(obj.customComponent)
   if (!hasShader) {
@@ -180,6 +196,7 @@ export function validateCustomNodeManifest(data: unknown): CustomNodeValidationR
 
 export class CustomNodeRegistry {
   private manifests = new Map<string, CustomNodeManifest>()
+  private aliases = new Map<string, string>()
   private customComponents = new Map<string, ComponentType<any>>()
 
   constructor() {
@@ -197,15 +214,20 @@ export class CustomNodeRegistry {
   }
 
   public unregister(id: string): boolean {
-    return this.manifests.delete(id)
+    const canonical = this.aliases.get(id) ?? id
+    for (const [alias, target] of this.aliases.entries()) {
+      if (target === canonical) this.aliases.delete(alias)
+    }
+    return this.manifests.delete(canonical)
   }
 
   public get(id: string): CustomNodeManifest | undefined {
-    return this.manifests.get(id)
+    const canonical = this.manifests.has(id) ? id : this.aliases.get(id)
+    return canonical ? this.manifests.get(canonical) : undefined
   }
 
   public has(id: string): boolean {
-    return this.manifests.has(id)
+    return this.manifests.has(id) || (this.aliases.has(id) && this.manifests.has(this.aliases.get(id)!))
   }
 
   public getAll(): CustomNodeManifest[] {
@@ -214,6 +236,7 @@ export class CustomNodeRegistry {
 
   public clear(): void {
     this.manifests.clear()
+    this.aliases.clear()
     this.customComponents.clear()
   }
 
@@ -245,7 +268,7 @@ export class CustomNodeRegistry {
           this.register(res.manifest)
           const filenameMatch = path.match(/([^/\\]+)\.json$/)
           if (filenameMatch && filenameMatch[1] && filenameMatch[1] !== res.manifest.id) {
-            this.manifests.set(filenameMatch[1], res.manifest)
+            this.aliases.set(filenameMatch[1], res.manifest.id)
           }
           discovered.push(res.manifest)
         } else {

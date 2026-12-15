@@ -45,7 +45,7 @@ export function AudioDynamicsSection() {
 
   const handleTogglePlay = async () => {
     const audioEngine = getAudioEngine() ?? (await loadAudioEngine())
-    setIsAudioPlaying(audioEngine.togglePlay())
+    setIsAudioPlaying(await audioEngine.togglePlay())
   }
 
   const handleSourceChange = async (type: AudioSourceType) => {
@@ -59,16 +59,23 @@ export function AudioDynamicsSection() {
     const file = e.target.files?.[0]
     if (file) {
       const audioEngine = getAudioEngine() ?? (await loadAudioEngine())
-      await audioEngine.loadCustomAudioFile(file)
-      setAudioSourceType("file")
-      setIsAudioPlaying(audioEngine.getIsPlaying())
+      const ok = await audioEngine.loadCustomAudioFile(file)
+      if (ok) {
+        setAudioSourceType("file")
+        setIsAudioPlaying(audioEngine.getIsPlaying())
+      }
     }
+    e.target.value = ""
   }
 
   const handleStartMic = async () => {
     const audioEngine = getAudioEngine() ?? (await loadAudioEngine())
-    await audioEngine.startMicrophone()
-    setAudioSourceType("mic")
+    const ok = await audioEngine.startMicrophone()
+    if (ok === false) {
+      setAudioSourceType(audioEngine.getSourceType())
+    } else {
+      setAudioSourceType("mic")
+    }
     setIsAudioPlaying(audioEngine.getIsPlaying())
   }
 

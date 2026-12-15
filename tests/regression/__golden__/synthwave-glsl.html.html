@@ -6,7 +6,7 @@
   <canvas id="shader-canvas" style="width: 100%; height: 100%; display: block;"></canvas>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
 <script>
 (function() {
   var container = document.getElementById('shader-container');
@@ -35,7 +35,7 @@
     fragmentShader: `
       precision highp float;
       
-      in vec3 v_world_pos;
+      varying vec3 v_world_pos;
       
       uniform float u_time;
       uniform vec3 u_gridColor;
@@ -89,6 +89,7 @@
       }
     `,
     uniforms: uniforms,
+    extensions: { derivatives: true },
     transparent: true
   });
 

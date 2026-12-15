@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest"
 import { WebSocket } from "ws"
-import { join } from "path"
+import { join, resolve } from "path"
 import { tmpdir } from "os"
+import { spawnSync } from "child_process"
 import { writeFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "fs"
 import {
   isAllowedOrigin,
@@ -19,6 +20,8 @@ import {
   getBridgeApiHeaders,
   getBridgeHttpUrl,
 } from "@/bridge/wsBridgeClient"
+import { dispatchAICall, normalizeEndpointUrl, safeFetch } from "@/core/ai/providers"
+import { useAISettingsStore } from "@/core/ai/aiSettingsStore"
 
 const SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef"
 const SHADER = "@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }"
@@ -538,6 +541,7 @@ describe("Local bridge RPC security (scripts/bridge.js)", () => {
         "https://api.anthropic.com/v1/messages",
         "https://generativelanguage.googleapis.com/v1beta/models",
         "https://api.openai.com/v1/chat/completions",
+        "https://openrouter.ai/api/v1/chat/completions",
         "http://localhost:11434/api/generate",
         "http://127.0.0.1:1234/v1/chat/completions",
       ]) {
@@ -770,6 +774,247 @@ describe("Local bridge RPC security (scripts/bridge.js)", () => {
     it("getBridgeHttpUrl normalises the leading slash", () => {
       expect(getBridgeHttpUrl("/api/agent/execute")).toBe("http://localhost:8642/api/agent/execute")
       expect(getBridgeHttpUrl("api/status")).toBe("http://localhost:8642/api/status")
+    })
+  })
+
+  describe("Phase 0A bridge hardening & AI proxy streaming", () => {
+    it("rejects non-string payload.source on /api/agent/execute with 400", async () => {
+      for (const bad of [{ source: 123 }, { source: { code: "fn main(){}" } }, { source: ["a"] }]) {
+        const res = await post("/api/agent/execute", bad, auth)
+        expect(res.status).toBe(400)
+        expect((await res.json()).error).toMatch(/source/)
+      }
+    })
+
+    it("returns 400 on malformed Host header / request URL instead of crashing", async () => {
+      const net = await import("net")
+      const port = Number(new URL(baseUrl).port)
+      const status = await new Promise<number>((done, fail) => {
+        const sock = net.createConnection(port, "127.0.0.1", () => {
+          sock.write("GET /api/health HTTP/1.1\r\nHost: invalid host:bad\r\nConnection: close\r\n\r\n")
+        })
+        let raw = ""
+        sock.on("data", (d) => { raw += d.toString("utf8") })
+        sock.on("end", () => {
+          const m = raw.match(/^HTTP\/1\.1 (\d{3})/)
+          done(m ? parseInt(m[1], 10) : 0)
+        })
+        sock.on("error", fail)
+      })
+      expect(status).toBe(400)
+    })
+
+    it("forwards GET method, normalizes headers, preserves Content-Type, and streams SSE chunks", async () => {
+      const { createServer } = await import("http")
+      let seenMethod = ""
+      let seenAuthHeader = ""
+      const mockUpstream = createServer((req, res) => {
+        seenMethod = req.method || ""
+        seenAuthHeader = String(req.headers["x-custom-key"] || "")
+        if (req.url === "/api/tags") {
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ models: [{ name: "llama3" }] }))
+          return
+        }
+        if (req.url === "/v1/chat/completions") {
+          res.writeHead(200, { "Content-Type": "text/event-stream" })
+          res.write('data: {"choices":[{"delta":{"content":"hello "}}]}\n\n')
+          setTimeout(() => {
+            res.write('data: {"choices":[{"delta":{"content":"world"}}]}\n\n')
+            res.write("data: [DONE]\n\n")
+            res.end()
+          }, 25)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      }).listen(0, "127.0.0.1")
+      await new Promise((r) => mockUpstream.once("listening", r))
+      const upstreamPort = (mockUpstream.address() as { port: number }).port
+      process.env.SHADER_STUDIO_PROXY_LOCAL_PORTS = String(upstreamPort)
+      try {
+        const getRes = await post(
+          "/api/ai/proxy",
+          {
+            targetUrl: `http://127.0.0.1:${upstreamPort}/api/tags`,
+            method: "GET",
+            headers: [["X-Custom-Key", "abc123"]],
+          },
+          auth
+        )
+        expect(getRes.status).toBe(200)
+        expect(seenMethod).toBe("GET")
+        expect(seenAuthHeader).toBe("abc123")
+        expect(await getRes.json()).toEqual({ models: [{ name: "llama3" }] })
+
+        const badMethod = await post(
+          "/api/ai/proxy",
+          { targetUrl: `http://127.0.0.1:${upstreamPort}/api/tags`, method: "DELETE" },
+          auth
+        )
+        expect(badMethod.status).toBe(400)
+
+        const sseRes = await post(
+          "/api/ai/proxy",
+          {
+            targetUrl: `http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+            method: "POST",
+            body: { stream: true },
+          },
+          auth
+        )
+        expect(sseRes.status).toBe(200)
+        expect(sseRes.headers.get("content-type")).toContain("text/event-stream")
+        const sseText = await sseRes.text()
+        expect(sseText).toContain("hello ")
+        expect(sseText).toContain("world")
+      } finally {
+        delete process.env.SHADER_STUDIO_PROXY_LOCAL_PORTS
+        mockUpstream.close()
+      }
+    })
+
+    it("lists uppercase shader files (.WGSL/.GLSL) case-insensitively", async () => {
+      const upperDir = join(base, "upper-case-shaders")
+      mkdirSync(upperDir, { recursive: true })
+      writeFileSync(join(upperDir, "UPPER.WGSL"), SHADER)
+      writeFileSync(join(upperDir, "README.MD"), "ignore me")
+      const upperBridge = createBridgeServer({ port: 0, token: SECRET, directory: upperDir, quiet: true })
+      const p = await upperBridge.listen(0)
+      try {
+        const ws = new WebSocket(`ws://127.0.0.1:${p}?token=${SECRET}`)
+        const listMsg = await new Promise<{ files: string[] }>((done) => {
+          ws.on("message", (raw) => {
+            const m = JSON.parse(raw.toString())
+            if (m.type === "list") done(m)
+          })
+        })
+        ws.close()
+        expect(listMsg.files).toHaveLength(1)
+        expect(listMsg.files[0]).toContain("UPPER.WGSL")
+      } finally {
+        await upperBridge.close()
+      }
+    })
+
+    it("CLI rejects invalid --port arguments (NaN or out of range)", () => {
+      const script = resolve(process.cwd(), "scripts/bridge.js")
+      for (const badArgs of [["--port", "not-a-number"], ["--port", "0"], ["--port", "70000"], ["--port"]]) {
+        const res = spawnSync(process.execPath, [script, ...badArgs], {
+          env: { ...process.env, NODE_ENV: "production" },
+          encoding: "utf8",
+          timeout: 5000,
+        })
+        expect(res.status, badArgs.join(" ")).not.toBe(0)
+        expect(res.stderr).toMatch(/Invalid --port/i)
+      }
+    })
+  })
+
+  describe("Phase 0A AI providers hardening", () => {
+    it("normalizeEndpointUrl preserves query parameters and handles local/ipv6 hosts", () => {
+      expect(normalizeEndpointUrl("https://my.azure.example/openai/deployments/gpt4?api-version=2024-02-01")).toBe(
+        "https://my.azure.example/openai/deployments/gpt4/v1/chat/completions?api-version=2024-02-01"
+      )
+      expect(normalizeEndpointUrl("http://localhost:8080/v1/?key=abc")).toBe(
+        "http://localhost:8080/v1/chat/completions?key=abc"
+      )
+      expect(normalizeEndpointUrl("[::1]:11434")).toBe("http://[::1]:11434/v1/chat/completions")
+    })
+
+    it("safeFetch forwards method, normalizes Headers instances, and uses URL hostname for local proxy fallback", async () => {
+      setBridgeToken("proxy-tok")
+      const fetchMock = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ models: [] }), { status: 200, headers: { "Content-Type": "application/json" } }))
+      vi.stubGlobal("fetch", fetchMock)
+      try {
+        const hdrs = new Headers({ "X-Api-Key": "secret-hdr" })
+        const r = await safeFetch("http://[::1]:11434/api/tags", { method: "GET", headers: hdrs }, true)
+        expect(r.status).toBe(200)
+        const proxyBody = JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))
+        expect(proxyBody.method).toBe("GET")
+        expect(proxyBody.headers["x-api-key"]).toBe("secret-hdr")
+
+        // Must NOT proxy non-local URL that merely contains "localhost" in path/query
+        const netErr = new TypeError("Failed to fetch")
+        const nonLocalMock = vi.fn().mockRejectedValueOnce(netErr)
+        vi.stubGlobal("fetch", nonLocalMock)
+        await expect(safeFetch("https://evil.example.com/localhost/steal", { method: "GET" }, true)).rejects.toThrow("Failed to fetch")
+        expect(nonLocalMock).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.unstubAllGlobals()
+        setBridgeToken(null)
+      }
+    })
+
+    it("Gemini 2.5 thinking responses join all non-thought parts and never double-read SSE streams", async () => {
+      const settings = useAISettingsStore.getState()
+      const sseStream = new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder()
+          controller.enqueue(
+            enc.encode(
+              'data: {"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"partA "},{"text":"partB"}]}}]}\n\n'
+            )
+          )
+          controller.close()
+        },
+      })
+      const fetchStream = vi.fn().mockResolvedValue(new Response(sseStream, { status: 200, headers: { "Content-Type": "text/event-stream" } }))
+      vi.stubGlobal("fetch", fetchStream)
+      try {
+        const chunks: string[] = []
+        const result = await dispatchAICall(
+          "gemini",
+          [{ role: "user", content: "hi" }],
+          { ...settings, apiKeys: { ...settings.apiKeys, gemini: "k" } },
+          (c) => chunks.push(c)
+        )
+        expect(result).toBe("partA partB")
+        expect(chunks.join("")).toBe("partA partB")
+
+        // Non-SSE JSON fallback when onChunk is active (even without application/json header) must NOT throw Body is unusable
+        const nonSseJson = JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "thought", thought: true }, { text: "fallback-ok" }] } }],
+        })
+        const jsonStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(nonSseJson))
+            controller.close()
+          },
+        })
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(jsonStream, { status: 200 })))
+        const fbChunks: string[] = []
+        const fallbackRes = await dispatchAICall(
+          "gemini",
+          [{ role: "user", content: "hi" }],
+          { ...settings, apiKeys: { ...settings.apiKeys, gemini: "k" } },
+          (c) => fbChunks.push(c)
+        )
+        expect(fallbackRes).toBe("fallback-ok")
+        expect(fbChunks).toEqual(["fallback-ok"])
+
+        // Empty SSE stream with onChunk throws clean empty-response error, NOT Body is unusable
+        const emptySse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"))
+            controller.close()
+          },
+        })
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(emptySse, { status: 200, headers: { "Content-Type": "text/event-stream" } })))
+        await expect(
+          dispatchAICall(
+            "openai",
+            [{ role: "user", content: "hi" }],
+            { ...settings, apiKeys: { ...settings.apiKeys, openai: "k" } },
+            () => {}
+          )
+        ).rejects.toThrow(/empty response/i)
+      } finally {
+        vi.unstubAllGlobals()
+      }
     })
   })
 })

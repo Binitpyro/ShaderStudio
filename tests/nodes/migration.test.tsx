@@ -304,10 +304,10 @@ describe("React Flow v12 Migration: Complete Node Catalog Instantiation", () => 
   })
 
   describe("NodeGraph Canvas nodeTypes Map Registration", () => {
-    it("registers all 17 node components in NodeGraph.tsx nodeTypes dictionary", async () => {
+    it("registers all node components in NodeGraph.tsx nodeTypes dictionary", async () => {
       const { nodeTypes } = await import("@/components/NodeGraph")
       const registeredKeys = Object.keys(nodeTypes)
-      expect(registeredKeys.length).toBe(17)
+      expect(registeredKeys.length).toBeGreaterThanOrEqual(17)
 
       const expectedTypes = [
         "mesh",
@@ -327,6 +327,20 @@ describe("React Flow v12 Migration: Complete Node Catalog Instantiation", () => 
         "math_expression",
         "comment",
         "frame",
+        "shader_math",
+        "shader_vector_math",
+        "shader_combine_xyz",
+        "shader_separate_xyz",
+        "shader_combine_color",
+        "shader_separate_color",
+        "shader_mix",
+        "shader_map_range",
+        "shader_value",
+        "shader_color",
+        "shader_tex_coord",
+        "shader_color_ramp",
+        "shader_noise",
+        "shader_principled_bsdf",
       ]
 
       for (const t of expectedTypes) {

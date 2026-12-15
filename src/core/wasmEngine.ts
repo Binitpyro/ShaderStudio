@@ -1,7 +1,8 @@
-import { generatePbrPixelBuffers, type BakeOptions } from "@/core/textureBaker"
+import { encodePngRgba, generatePbrPixelBuffers, type BakeOptions } from "@/core/textureBaker"
 import { createZipArchive, type ZipFileInput } from "@/utils/zipBuilder"
 import { parseWgslUniforms } from "@/parsers/wgslUniforms"
 import { parseGlslUniforms } from "@/parsers/glslUniforms"
+import { computeUniformBufferLayout } from "@/core/uniformLayout"
 import {
   transpileToUnityHLSL,
   transpileToGodotShader,
@@ -285,13 +286,20 @@ class WasmEngine {
       metallicMode: options.metallicMode,
     })
 
+    const albedoPng = encodePngRgba(pixelBuffers.albedo, width, height)
+    const normalPng = encodePngRgba(pixelBuffers.normal, width, height)
+    const roughnessPng = encodePngRgba(pixelBuffers.roughness, width, height)
+    const heightPng = encodePngRgba(pixelBuffers.heightMap, width, height)
+    const metallicPng = encodePngRgba(pixelBuffers.metallic, width, height)
+    const aoPng = encodePngRgba(pixelBuffers.ao, width, height)
+
     const files: ZipFileInput[] = [
-      { name: "albedo.raw", data: new Uint8Array(pixelBuffers.albedo.buffer) },
-      { name: "normal.raw", data: new Uint8Array(pixelBuffers.normal.buffer) },
-      { name: "roughness.raw", data: new Uint8Array(pixelBuffers.roughness.buffer) },
-      { name: "height.raw", data: new Uint8Array(pixelBuffers.heightMap.buffer) },
-      { name: "metallic.raw", data: new Uint8Array(pixelBuffers.metallic.buffer) },
-      { name: "ao.raw", data: new Uint8Array(pixelBuffers.ao.buffer) },
+      { name: "albedo.png", data: albedoPng },
+      { name: "normal.png", data: normalPng },
+      { name: "roughness.png", data: roughnessPng },
+      { name: "height.png", data: heightPng },
+      { name: "metallic.png", data: metallicPng },
+      { name: "ao.png", data: aoPng },
       {
         name: "material_manifest.json",
         data: new TextEncoder().encode(
@@ -299,6 +307,14 @@ class WasmEngine {
             {
               generator: "Shader Studio PBR Baker (TS Fallback)",
               resolution: `${width}x${height}`,
+              maps: {
+                albedo: "albedo.png",
+                normal: "normal.png",
+                roughness: "roughness.png",
+                height: "height.png",
+                metallic: "metallic.png",
+                ao: "ao.png",
+              },
               timestamp: new Date().toISOString(),
             },
             null,
@@ -309,12 +325,12 @@ class WasmEngine {
     ]
 
     return {
-      albedo_png: new Uint8Array(pixelBuffers.albedo.buffer),
-      normal_png: new Uint8Array(pixelBuffers.normal.buffer),
-      roughness_png: new Uint8Array(pixelBuffers.roughness.buffer),
-      height_png: new Uint8Array(pixelBuffers.heightMap.buffer),
-      metallic_png: new Uint8Array(pixelBuffers.metallic.buffer),
-      ao_png: new Uint8Array(pixelBuffers.ao.buffer),
+      albedo_png: albedoPng,
+      normal_png: normalPng,
+      roughness_png: roughnessPng,
+      height_png: heightPng,
+      metallic_png: metallicPng,
+      ao_png: aoPng,
       zip_archive: createZipArchive(files),
       width,
       height,
@@ -332,19 +348,46 @@ class WasmEngine {
       console.warn("[WasmEngine] Worker reflectUniforms failed, falling back to TS:", err)
     }
 
-    // TypeScript Fallback
+    // TypeScript Fallback with real std140/WGSL buffer layout
     const tsUniforms: ParsedUniform[] = lang === "wgsl" ? parseWgslUniforms(source) : parseGlslUniforms(source)
+    let layoutFields: Record<string, { offset: number; size: number; arrayCount?: number }> = {}
+    try {
+      layoutFields = computeUniformBufferLayout(tsUniforms).fields
+    } catch {
+      layoutFields = {}
+    }
 
-    return tsUniforms.map((u, idx) => ({
-      name: u.name,
-      type_name: u.type,
-      kind: u.kind,
-      offset: idx * 16,
-      size: 16,
-      array_length: undefined,
-      group: 0,
-      binding: idx,
-    }))
+    let nextTexBinding = 1
+    let fallbackOffset = 0
+    return tsUniforms.map((u) => {
+      const isTex = u.kind === "texture" || u.type === "texture"
+      if (isTex) {
+        return {
+          name: u.name,
+          type_name: u.type,
+          kind: u.kind,
+          offset: 0,
+          size: 0,
+          array_length: undefined,
+          group: 0,
+          binding: nextTexBinding++,
+        }
+      }
+      const field = layoutFields[u.name] ?? layoutFields[u.name.replace(/\[\d+\]$/, "")]
+      const size = field?.size ?? 16
+      const offset = field?.offset ?? fallbackOffset
+      if (!field) fallbackOffset += size
+      return {
+        name: u.name,
+        type_name: u.type,
+        kind: u.kind,
+        offset,
+        size,
+        array_length: field?.arrayCount ?? u.arrayLength,
+        group: 0,
+        binding: 0,
+      }
+    })
   }
 
   /**
@@ -353,12 +396,17 @@ class WasmEngine {
   public async transpileShader(
     source: string,
     target: "unity" | "godot" | "shadertoy",
-    options: Partial<EngineExportOptions> = {}
+    options: Partial<EngineExportOptions> & { sourceLang?: "wgsl" | "glsl" } = {}
   ): Promise<string> {
+    const isWgsl = options.sourceLang
+      ? options.sourceLang === "wgsl"
+      : /@(?:fragment|vertex|compute)\b|\bfn\s+\w+\s*\(|\bvar\s*</.test(source)
+    const sourceLang = isWgsl ? "wgsl" : "glsl"
+
     try {
       const res = await this.call<any>(
         "TRANSPILE_SHADER",
-        { source, target, shaderName: options.shaderName, sourceLang: "wgsl" },
+        { source, target, shaderName: options.shaderName, sourceLang },
         "parse"
       )
       if (res !== null) return typeof res === "string" ? res : res.code || ""
@@ -366,7 +414,20 @@ class WasmEngine {
       console.warn("[WasmEngine] Worker transpileShader failed, falling back to TS:", err)
     }
 
-    // TypeScript Fallback
+    // TypeScript / in-process Naga fallback
+    if (isWgsl) {
+      const { generateExport } = await import("@/core/engineTranspiler")
+      const exported = await generateExport(target, {
+        wgslSource: source,
+        glslSource: "",
+        shaderName: options.shaderName,
+        parsedUniforms: options.parsedUniforms,
+        uniformValues: options.uniformValues,
+      })
+      if ("code" in exported) return exported.code
+      throw new Error(exported.error)
+    }
+
     const exportOptions: EngineExportOptions = {
       shaderSource: source,
       shaderName: options.shaderName,
@@ -500,7 +561,32 @@ class WasmEngine {
       for (let i = 0; i < pos.length; i++) pos[i] *= scale
     }
 
-    const norm = normals ? new Float32Array(normals) : new Float32Array(pos.length).fill(1)
+    let norm: Float32Array
+    if (normals && normals.length === pos.length) {
+      norm = new Float32Array(normals)
+    } else {
+      norm = new Float32Array(pos.length)
+      for (let i = 0; i + 8 < pos.length; i += 9) {
+        const ax = pos[i + 3] - pos[i]
+        const ay = pos[i + 4] - pos[i + 1]
+        const az = pos[i + 5] - pos[i + 2]
+        const bx = pos[i + 6] - pos[i]
+        const by = pos[i + 7] - pos[i + 1]
+        const bz = pos[i + 8] - pos[i + 2]
+        const nx = ay * bz - az * by
+        const ny = az * bx - ax * bz
+        const nz = ax * by - ay * bx
+        const len = Math.hypot(nx, ny, nz)
+        const ux = len > 1e-6 ? nx / len : 0
+        const uy = len > 1e-6 ? ny / len : 1
+        const uz = len > 1e-6 ? nz / len : 0
+        for (let v = 0; v < 3; v++) {
+          norm[i + v * 3] = ux
+          norm[i + v * 3 + 1] = uy
+          norm[i + v * 3 + 2] = uz
+        }
+      }
+    }
     const uv = uvs ? new Float32Array(uvs) : new Float32Array((pos.length / 3) * 2).fill(0)
     const vertexCount = pos.length / 3
 

@@ -65,17 +65,22 @@ export const shaderSource = ${JSON.stringify(fragment)};
 export const defaultVertexShader = ${JSON.stringify(vertex)};
 
 export interface MaterialUniforms {
-  time: number;
-  resolution: [number, number];
+  u_time: THREE.IUniform<number>;
+  u_resolution: THREE.IUniform<THREE.Vector2>;
+  [uniform: string]: THREE.IUniform<any>;
 }
 
-export function createMaterial(renderer: any): THREE.ShaderMaterial {
+export function createMaterial(renderer?: THREE.WebGLRenderer | null): THREE.ShaderMaterial {
+  const resolution = new THREE.Vector2(1920, 1080);
+  if (renderer && typeof renderer.getSize === 'function') {
+    renderer.getSize(resolution);
+  }
   return new THREE.ShaderMaterial({
     vertexShader: defaultVertexShader,
     fragmentShader: shaderSource,
     uniforms: {
       u_time: { value: 0 },
-      u_resolution: { value: new THREE.Vector2(1920, 1080) },${extraUniforms}
+      u_resolution: { value: resolution },${extraUniforms}
     },
   });
 }
