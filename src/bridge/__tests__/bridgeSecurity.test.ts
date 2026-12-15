@@ -7,6 +7,7 @@ describe("Bridge Security & SSRF Protection", () => {
     expect(isAllowedAiUrl("https://api.anthropic.com/v1/messages")).toBe(true)
     expect(isAllowedAiUrl("https://generativelanguage.googleapis.com/v1beta/models")).toBe(true)
     expect(isAllowedAiUrl("https://api.openai.com/v1/chat/completions")).toBe(true)
+    expect(isAllowedAiUrl("https://openrouter.ai/api/v1/chat/completions")).toBe(true)
   })
 
   it("allows local offline LLMs on localhost and 127.0.0.1", () => {

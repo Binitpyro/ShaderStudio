@@ -35,6 +35,14 @@ fn hash33(p: vec3<f32>) -> vec3<f32> {
   return fract(sin(q) * 43758.5453123) * 2.0 - 1.0;
 }
 
+fn safeNormalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let lenSq = dot(v, v);
+  if (lenSq > 1.0e-12) {
+    return v * inverseSqrt(lenSq);
+  }
+  return fallback;
+}
+
 // 3D Gradient Noise
 fn noise3D(p: vec3<f32>) -> f32 {
   let i = floor(p);
@@ -73,7 +81,7 @@ fn curlNoise(p: vec3<f32>) -> vec3<f32> {
   let y = (n_z1 - n_z2) - (n_x1 - n_x2);
   let z = (n_x1 - n_x2) - (n_y1 - n_y2);
 
-  return normalize(vec3<f32>(x, y, z) / (2.0 * e));
+  return safeNormalize(vec3<f32>(x, y, z) / (2.0 * e), vec3<f32>(0.0));
 }
 
 @compute @workgroup_size(64)
@@ -94,7 +102,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
   // Inward gentle spherical gravity to keep particles in view volume
   let distToCenter = length(p.position);
-  let centerPull = -normalize(p.position) * max(distToCenter - 1.5, 0.0) * 2.0;
+  let centerPull = -safeNormalize(p.position, vec3<f32>(0.0)) * max(distToCenter - 1.5, 0.0) * 2.0;
 
   p.velocity = p.velocity * params.damping + (force + centerPull) * dt * speed;
   p.position = p.position + p.velocity * dt * speed;

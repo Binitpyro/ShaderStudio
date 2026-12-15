@@ -152,6 +152,11 @@ function MathExpressionNodeComponent({ id, data, selected }: FlowNodeProps<MathE
                 const t = e.target.value as typeof outputType
                 setOutputType(t)
                 data.outputType = t
+                const evt = new CustomEvent("nodeDataChanged", {
+                  detail: { nodeId: id, data: { ...data, outputType: t } },
+                  bubbles: true,
+                })
+                document.dispatchEvent(evt)
               }}
               className={cn(nodeSelectClass, "num h-6 w-auto px-1 text-2xs")}
             >

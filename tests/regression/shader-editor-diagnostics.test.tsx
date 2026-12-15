@@ -198,7 +198,7 @@ describe("Milestone 5 Challenger 2: Adversarial Stress Suite (Parameters & Edito
   // Suite 6: Milestone 4 Monaco Editor — Multi-Tab Backend Switching & Languages
   // ==========================================================================
   describe("Suite 6: Monaco ShaderEditor — Multi-Tab Backend Switching & Languages", () => {
-    it("renders Render Shader and Compute Shader (WGSL) tabs with 'rust' language on WebGPU", () => {
+    it("renders Render Shader and Compute Shader (WGSL) tabs with 'wgsl' language on WebGPU", () => {
       useProjectStore.setState({
         activeBackend: "webgpu",
         activeEditorTab: "render",
@@ -209,7 +209,7 @@ describe("Milestone 5 Challenger 2: Adversarial Stress Suite (Parameters & Edito
       expect(html).toContain("Render Shader")
       expect(html).toContain("data-testid=\"tab-compute\"")
       expect(html).toContain("Compute Shader (WGSL)")
-      expect(html).toContain("data-language=\"rust\"")
+      expect(html).toContain("data-language=\"wgsl\"")
       expect(html).not.toContain("Fragment Shader")
       expect(html).not.toContain("Vertex Shader")
     })
@@ -673,7 +673,7 @@ describe("Challenger 2 M4: Editor Sync, Compute Routing & Multi-Vendor Diagnosti
       expect(threeHtml).not.toContain("data-testid=\"tab-render\"")
     })
 
-    it("correctly toggles syntax highlighting language between glsl and rust (WGSL)", () => {
+    it("correctly toggles syntax highlighting language between glsl and wgsl", () => {
       // 1. In WebGL2: fragment is glsl
       useProjectStore.setState({
         activeBackend: "webgl2",
@@ -690,13 +690,13 @@ describe("Challenger 2 M4: Editor Sync, Compute Routing & Multi-Vendor Diagnosti
       html = renderToStaticMarkup(<ShaderEditor />)
       expect(html).toContain("data-language=\"glsl\"")
 
-      // 3. In WebGL2: compute tab (e.g. via edit event) is rust (WGSL)
+      // 3. In WebGL2: compute tab (e.g. via edit event) is wgsl
       useProjectStore.setState({
         activeBackend: "webgl2",
         activeEditorTab: "compute",
       })
       html = renderToStaticMarkup(<ShaderEditor />)
-      expect(html).toContain("data-language=\"rust\"")
+      expect(html).toContain("data-language=\"wgsl\"")
 
       // 4. In Three.js: fragment and vertex are glsl
       useProjectStore.setState({
@@ -706,21 +706,21 @@ describe("Challenger 2 M4: Editor Sync, Compute Routing & Multi-Vendor Diagnosti
       html = renderToStaticMarkup(<ShaderEditor />)
       expect(html).toContain("data-language=\"glsl\"")
 
-      // 5. In WebGPU: render tab is rust (WGSL)
+      // 5. In WebGPU: render tab is wgsl
       useProjectStore.setState({
         activeBackend: "webgpu",
         activeEditorTab: "render",
       })
       html = renderToStaticMarkup(<ShaderEditor />)
-      expect(html).toContain("data-language=\"rust\"")
+      expect(html).toContain("data-language=\"wgsl\"")
 
-      // 6. In WebGPU: compute tab is rust (WGSL)
+      // 6. In WebGPU: compute tab is wgsl
       useProjectStore.setState({
         activeBackend: "webgpu",
         activeEditorTab: "compute",
       })
       html = renderToStaticMarkup(<ShaderEditor />)
-      expect(html).toContain("data-language=\"rust\"")
+      expect(html).toContain("data-language=\"wgsl\"")
     })
 
     it("switching activeBackend in store seamlessly normalizes activeEditorTab and syntax language", () => {

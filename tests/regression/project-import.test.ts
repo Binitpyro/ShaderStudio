@@ -1,4 +1,29 @@
-import { describe, it, expect, vi } from "vitest"
+// @vitest-environment happy-dom
+import "../setup/rtl"
+import * as React from "react"
+import { describe, it, expect, vi, beforeEach } from "vitest"
+import { render, screen, fireEvent, waitFor } from "@testing-library/react"
+
+const mockDbOps = vi.hoisted(() => ({
+  listProjects: vi.fn(async () => [] as Array<{ name: string; updatedAt: number; projectId?: string }>),
+  saveProject: vi.fn(async (_data: any) => 1),
+  loadProject: vi.fn(async (_key: string) => null as any),
+  deleteProject: vi.fn(async (_key: string) => {}),
+  saveSnapshot: vi.fn(async () => {}),
+}))
+
+vi.mock("@/db", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/db")>()
+  return {
+    ...actual,
+    listProjects: (...a: Parameters<typeof actual.listProjects>) => mockDbOps.listProjects(...a),
+    saveProject: (...a: Parameters<typeof actual.saveProject>) => mockDbOps.saveProject(...a),
+    loadProject: (...a: Parameters<typeof actual.loadProject>) => mockDbOps.loadProject(...a),
+    deleteProject: (...a: Parameters<typeof actual.deleteProject>) => mockDbOps.deleteProject(...a),
+    saveSnapshot: (...a: Parameters<typeof actual.saveSnapshot>) => mockDbOps.saveSnapshot(...a),
+  }
+})
+
 import {
   validateProjectImport,
   validateStoredProject,
@@ -6,9 +31,20 @@ import {
   resolveOpenedProject,
   loadProjectFrom,
   deleteProjectFrom,
+  upsertProject,
+  saveSnapshotTo,
+  MAX_SNAPSHOTS,
   type ProjectRwTable,
+  type ProjectTable,
   type SavedProject,
+  type SnapshotTable,
+  type ShaderSnapshot,
 } from "@/db"
+import { ProjectPanel } from "@/components/ProjectPanel"
+import { FileImporter } from "@/components/FileImporter"
+import { useProjectStore } from "@/stores/projectStore"
+import { useFileSystemStore } from "@/stores/fileSystemStore"
+import { stopFolderSync } from "@/services/folderSync"
 
 const good = () => ({
   name: "Mine",
@@ -51,6 +87,8 @@ describe("project import validation", () => {
     ["file:///C:/secrets.png"],
     ["//evil.example/x.png"],
     ["data:text/html;base64,PGh0bWw+"],
+    ["/environments/../secret.png"],
+    ["/environments/sub/../../secret.png"],
   ])("drops malicious customTextureSrc %s with a warning", (src) => {
     const raw = good()
     raw.environmentSettings.customTextureSrc = src
@@ -59,8 +97,14 @@ describe("project import validation", () => {
     expect(r.warnings.join(" ")).toContain("customTextureSrc")
   })
 
-  it("keeps data:image, blob: and https: texture sources", () => {
-    for (const src of ["data:image/png;base64,AAAA", "blob:https://x/1", "https://x/y.png"]) {
+  it("keeps data:image, blob:, https: and /environments/ texture sources", () => {
+    for (const src of [
+      "data:image/png;base64,AAAA",
+      "blob:https://x/1",
+      "https://x/y.png",
+      "/environments/daylight.jpg",
+      "/environments/cloudy/cloudy_03.jpg",
+    ]) {
       const raw = good()
       raw.environmentSettings.customTextureSrc = src
       expect(ok(raw).data.environmentSettings?.customTextureSrc).toBe(src)
@@ -241,5 +285,191 @@ describe("opening a .shaderstudio file keeps identity", () => {
     if (!r.ok) throw new Error(r.error)
     expect(r.fileProjectId).toBeUndefined()
     expect(resolveOpenedProject(r.data, r.fileProjectId, [{ name: "Mine" }], () => true).name).toBe("Mine (imported)")
+  })
+})
+
+describe("db snapshot retention and createdAt preservation", () => {
+  it("saveSnapshotTo caps retention at MAX_SNAPSHOTS (50) and deletes oldest snapshots", async () => {
+    const rows: Array<ShaderSnapshot & { id: number }> = []
+    let nextId = 1
+    let ts = 1000
+    vi.spyOn(Date, "now").mockImplementation(() => ++ts)
+
+    const table: SnapshotTable = {
+      add: async (row) => {
+        const id = nextId++
+        rows.push({ ...row, id })
+        return id
+      },
+      count: async () => rows.length,
+      orderBy: () => ({
+        limit: (n: number) => ({
+          primaryKeys: async () =>
+            [...rows].sort((a, b) => a.timestamp - b.timestamp).slice(0, n).map((r) => r.id),
+        }),
+      }),
+      bulkDelete: async (keys) => {
+        const drop = new Set(keys)
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (drop.has(rows[i].id)) rows.splice(i, 1)
+        }
+      },
+    }
+
+    for (let i = 0; i < MAX_SNAPSHOTS + 10; i++) {
+      await saveSnapshotTo(table, "a.wgsl", `v${i}`)
+    }
+    vi.restoreAllMocks()
+    expect(rows).toHaveLength(MAX_SNAPSHOTS)
+    expect(rows[0].content).toBe("v10")
+    expect(rows[rows.length - 1].content).toBe(`v${MAX_SNAPSHOTS + 9}`)
+  })
+
+  it("validateStoredProject preserves real epoch timestamps (> 1e6) and upsertProject keeps existing createdAt", async () => {
+    const row: any = { ...good(), projectId: "id-ts", createdAt: 1700000000000, updatedAt: 1700000005000 }
+    const validated = validateStoredProject(row)
+    expect(validated.ok).toBe(true)
+    if (validated.ok) {
+      expect(validated.data.createdAt).toBe(1700000000000)
+      expect(validated.data.updatedAt).toBe(1700000005000)
+    }
+
+    const rows: SavedProject[] = [{ ...row, id: 1 }]
+    const table: ProjectTable = {
+      where: (index: string) => ({ equals: (v: unknown) => ({ first: async () => rows.find((r) => (r as any)[index] === v) }) }),
+      update: async (id, changes) => { Object.assign(rows.find((r) => r.id === id)!, changes) },
+      add: async (r) => { rows.push(r); return rows.length },
+    }
+    await upsertProject(table, { ...row, createdAt: 9999999999999 })
+    expect(rows[0].createdAt).toBe(1700000000000)
+    expect(rows[0].updatedAt).toBeGreaterThanOrEqual(1700000005000)
+  })
+})
+
+describe("ProjectPanel overwrite confirmation, error banners, and file extension routing", () => {
+  beforeEach(() => {
+    mockDbOps.listProjects.mockReset().mockResolvedValue([])
+    mockDbOps.saveProject.mockReset().mockResolvedValue(1)
+    mockDbOps.loadProject.mockReset().mockResolvedValue(null)
+    mockDbOps.deleteProject.mockReset().mockResolvedValue(undefined)
+    useProjectStore.getState().resetProject()
+  })
+
+  it("prompts before overwriting an existing saved project name and supports Overwrite or Save as Copy", async () => {
+    mockDbOps.listProjects.mockResolvedValue([{ name: "Existing", projectId: "existing-id", updatedAt: 100 }])
+    render(React.createElement(ProjectPanel))
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.change(screen.getByPlaceholderText("Project name"), { target: { value: "Existing" } })
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" }).at(-1)!)
+
+    expect(await screen.findByRole("dialog", { name: "Overwrite confirmation" })).toBeTruthy()
+    expect(mockDbOps.saveProject).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole("button", { name: "Save as Copy" }))
+    await waitFor(() => expect(mockDbOps.saveProject).toHaveBeenCalledTimes(1))
+    expect(mockDbOps.saveProject.mock.calls[0][0].name).toBe("Existing (imported)")
+    expect(mockDbOps.saveProject.mock.calls[0][0].projectId).not.toBe("existing-id")
+  })
+
+  it("prompts on colliding .shaderstudio project import instead of silently overwriting", async () => {
+    mockDbOps.listProjects.mockResolvedValue([{ name: "Saved", projectId: "file-id", updatedAt: 100 }])
+    const { container } = render(React.createElement(ProjectPanel))
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+
+    const payload = JSON.stringify({ ...good(), projectId: "file-id", name: "Saved" })
+    const file = { name: "saved.shaderstudio", text: async () => payload } as unknown as File
+    fireEvent.change(input, { target: { files: [file] } })
+
+    expect(await screen.findByRole("dialog", { name: "Import conflict confirmation" })).toBeTruthy()
+    expect(mockDbOps.saveProject).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole("button", { name: "Import as Copy" }))
+    await waitFor(() => expect(mockDbOps.saveProject).toHaveBeenCalledTimes(1))
+    expect(mockDbOps.saveProject.mock.calls[0][0].name).toBe("Saved (imported)")
+    expect(mockDbOps.saveProject.mock.calls[0][0].projectId).not.toBe("file-id")
+  })
+
+  it("surfaces DB save/delete errors in a visible alert banner", async () => {
+    mockDbOps.listProjects.mockResolvedValue([{ name: "Broken", projectId: "id-1", updatedAt: 100 }])
+    mockDbOps.deleteProject.mockRejectedValueOnce(new Error("IndexedDB write failed"))
+    render(React.createElement(ProjectPanel))
+
+    fireEvent.click(screen.getByRole("button", { name: "Library" }))
+    const deleteBtn = await screen.findByTitle("Delete project")
+    fireEvent.click(deleteBtn)
+
+    const alert = await screen.findByRole("alert")
+    expect(alert.textContent).toContain("IndexedDB write failed")
+  })
+
+  it("auto-detects .wgsl vs .vert when opening raw shader files in ProjectPanel", async () => {
+    useProjectStore.getState().setActiveBackend("webgl2")
+    const { container } = render(React.createElement(ProjectPanel))
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+
+    const wgslFile = { name: "hero.wgsl", text: async () => "@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }" } as unknown as File
+    fireEvent.change(input, { target: { files: [wgslFile] } })
+    await waitFor(() => expect(useProjectStore.getState().activeBackend).toBe("webgpu"))
+    expect(useProjectStore.getState().wgslSource).toContain("@fragment fn fs")
+
+    const vertFile = { name: "pass.vert", text: async () => "void main() { gl_Position = vec4(0.0); }" } as unknown as File
+    fireEvent.change(input, { target: { files: [vertFile] } })
+    await waitFor(() => expect(useProjectStore.getState().activeBackend).toBe("webgl2"))
+    expect(useProjectStore.getState().vertexShaderSource).toContain("gl_Position")
+    expect(useProjectStore.getState().activeEditorTab).toBe("vertex")
+  })
+})
+
+describe("FileImporter extension detection, single primary compile, and webkitdirectory fallback", () => {
+  beforeEach(() => {
+    stopFolderSync()
+    useFileSystemStore.setState({ syncMode: "local", activeFilePath: null, fileHandles: new Map() })
+    useProjectStore.getState().resetProject()
+    mockDbOps.saveSnapshot.mockReset().mockResolvedValue(undefined)
+  })
+
+  it("readShaderFiles via showDirectoryPicker registers all handles but compiles only one primary shader", async () => {
+    const fileA = { name: "first.glsl", lastModified: 1, text: async () => "void main(){/* first */}" }
+    const fileB = { name: "second.glsl", lastModified: 2, text: async () => "void main(){/* second */}" }
+    const dirHandle = {
+      async *[Symbol.asyncIterator]() {
+        yield { kind: "file", name: "first.glsl", getFile: async () => fileA }
+        yield { kind: "file", name: "second.glsl", getFile: async () => fileB }
+      },
+    }
+    ;(window as any).showDirectoryPicker = vi.fn().mockResolvedValue(dirHandle)
+
+    useProjectStore.getState().setActiveBackend("webgpu")
+    const beforeCompile = useProjectStore.getState().recompileTrigger
+    render(React.createElement(FileImporter))
+
+    fireEvent.click(screen.getByRole("button", { name: /Connect local folder/i }))
+    await waitFor(() => expect(useFileSystemStore.getState().syncMode).toBe("folder"))
+
+    expect(useFileSystemStore.getState().fileHandles.size).toBe(2)
+    expect(useProjectStore.getState().activeBackend).toBe("webgl2")
+    expect(useProjectStore.getState().glslSource).toBe("void main(){/* first */}")
+    expect(useProjectStore.getState().recompileTrigger).toBe(beforeCompile + 1)
+
+    delete (window as any).showDirectoryPicker
+    stopFolderSync()
+  })
+
+  it("webkitdirectory fallback never stores null fileHandles and stays in local syncMode", async () => {
+    const { container } = render(React.createElement(FileImporter))
+    const folderInput = container.querySelector("input[webkitdirectory]") as HTMLInputElement
+
+    const files = [
+      { name: "main.wgsl", webkitRelativePath: "dir/main.wgsl", lastModified: 10, text: async () => "@fragment fn fs() {}" },
+      { name: "extra.wgsl", webkitRelativePath: "dir/extra.wgsl", lastModified: 11, text: async () => "@fragment fn extra() {}" },
+    ] as unknown as FileList
+
+    fireEvent.change(folderInput, { target: { files } })
+    await waitFor(() => expect(useProjectStore.getState().wgslSource).toBe("@fragment fn fs() {}"))
+
+    expect(useFileSystemStore.getState().syncMode).toBe("local")
+    expect(useFileSystemStore.getState().fileHandles.size).toBe(0)
+    expect(screen.getByRole("status").textContent).toContain("local mode")
   })
 })

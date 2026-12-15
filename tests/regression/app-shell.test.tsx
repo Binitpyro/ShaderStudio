@@ -3,30 +3,69 @@ import "../setup/rtl"
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react"
 
-const m = vi.hoisted(() => ({ connect: vi.fn(), play: vi.fn(async () => {}) }))
+const m = vi.hoisted(() => ({ connect: vi.fn(), play: vi.fn(async () => {}), throwWorkspace: false }))
 vi.mock("@/bridge/wsBridgeClient", () => ({ connect: m.connect }))
 vi.mock("@/components/Toolbar", () => ({ Toolbar: ({ onOpenExport }: { onOpenExport: () => void }) => <button onClick={onOpenExport}>open-export</button> }))
-vi.mock("@/components/layout/WorkspaceLayout", () => ({ WorkspaceLayout: () => <div data-testid="workspace" /> }))
+vi.mock("@/components/layout/WorkspaceLayout", () => ({
+  WorkspaceLayout: () => {
+    if (m.throwWorkspace) throw new Error("Simulated workspace crash")
+    return <div data-testid="workspace" />
+  },
+}))
 vi.mock("@/components/ExportModal", () => ({ ExportModal: ({ onClose }: { onClose: () => void }) => <button onClick={onClose}>export-modal</button> }))
 vi.mock("@/audio/audioEngine", () => ({ audioEngine: { play: m.play } }))
 
 import App, { syncParsedUniforms } from "@/App"
+import { STARTUP_STORAGE_KEY } from "@/components/StartupModal"
 import { useProjectStore } from "@/stores/projectStore"
 
 beforeEach(() => {
+  localStorage.clear()
+  localStorage.setItem(STARTUP_STORAGE_KEY, "true")
+  m.throwWorkspace = false
   m.connect.mockClear()
   m.play.mockClear()
   useProjectStore.getState().resetProject()
 })
 
 describe("App shell", () => {
-  it("connects the bridge, loads the starter scene into an empty project and renders the workspace", () => {
+  it("connects the bridge, loads the starter scene into an empty project when startup modal is hidden, and renders the workspace", () => {
     const load = vi.spyOn(useProjectStore.getState(), "loadStarterScene")
     useProjectStore.setState({ shaderSource: "", _graphNodes: [], loadStarterScene: load })
     render(<App />)
     expect(m.connect).toHaveBeenCalledTimes(1)
     expect(load).toHaveBeenCalled()
     expect(screen.getByTestId("workspace")).toBeTruthy()
+  })
+
+  it("gates loadStarterScene when StartupModal is shown on startup", () => {
+    localStorage.removeItem(STARTUP_STORAGE_KEY)
+    const load = vi.spyOn(useProjectStore.getState(), "loadStarterScene")
+    useProjectStore.setState({ shaderSource: "", _graphNodes: [], loadStarterScene: load })
+    render(<App />)
+    expect(screen.getByRole("dialog")).toBeTruthy()
+    expect(load).not.toHaveBeenCalled()
+
+    // Picking Open Empty leaves the project empty without auto-loading starter scene
+    fireEvent.click(screen.getByText("Start Empty Project"))
+    expect(load).not.toHaveBeenCalled()
+    expect(useProjectStore.getState().shaderSource).toBe("")
+  })
+
+  it("recovers WorkspaceLayout via ErrorBoundary Try Again handler", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    m.throwWorkspace = true
+    useProjectStore.setState({ deviceLost: true, lastCompileError: "prior error" })
+    render(<App />)
+    expect(screen.getByRole("alert")).toBeTruthy()
+    expect(screen.getByText("Workspace error")).toBeTruthy()
+
+    m.throwWorkspace = false
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }))
+    expect(screen.getByTestId("workspace")).toBeTruthy()
+    expect(useProjectStore.getState().deviceLost).toBe(false)
+    expect(useProjectStore.getState().lastCompileError).toBeNull()
+    errSpy.mockRestore()
   })
 
   it("does not reload the starter scene when the project already has a shader", () => {

@@ -4,7 +4,7 @@ import { readFileSync } from "fs"
 import { resolve } from "path"
 import { wasmEngine } from "@/core/wasmEngine"
 import { generatePbrPixelBuffers, bakePbrMaps } from "@/core/textureBaker"
-import { parseOBJ, parseOBJFast, loadModelFile, type ParsedGeometry } from "@/core/modelLoader"
+import { parseOBJ, parseOBJFast, loadModelFile, parseGLTF, type ParsedGeometry } from "@/core/modelLoader"
 import { customModelRegistry } from "@/core/customModelRegistry"
 import { createZipArchive } from "@/utils/zipBuilder"
 import {
@@ -529,7 +529,7 @@ f 2 4 3
       expect(await wasmEngine.init()).toBe(false)
     })
 
-    it("bakes PBR maps through the fallback and returns a PKZIP archive", async () => {
+    it("bakes PBR maps through the fallback and returns real PNGs inside a PKZIP archive", async () => {
       const w = 8
       const h = 8
       const res = await wasmEngine.bakePbr(new Uint8Array(gradientPixels(w, h)), w, h, {
@@ -540,13 +540,14 @@ f 2 4 3
       })
       expect([res.width, res.height]).toEqual([w, h])
       for (const k of ["albedo_png", "normal_png", "roughness_png", "height_png", "metallic_png", "ao_png"] as const) {
-        expect(res[k].length).toBe(w * h * 4)
+        expect([...res[k].subarray(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47])
+        expect(res[k].length).toBeGreaterThan(w * h * 4)
       }
       expect([...res.zip_archive.subarray(0, 4)]).toEqual(PK)
       expect(res.zip_archive.length).toBeGreaterThan(50)
     })
 
-    it("transpiles to unity / godot / shadertoy", async () => {
+    it("transpiles GLSL and WGSL to unity / godot / shadertoy", async () => {
       const src = "void main() { vec2 uv = gl_FragCoord.xy / u_resolution.xy; vec3 col = u_color.rgb * sin(u_time); fragColor = vec4(col, 1.0); }"
       const unity = await wasmEngine.transpileShader(src, "unity", { shaderName: "Custom/EngineTest" })
       expect(unity).toContain('Shader "Custom/EngineTest"')
@@ -557,14 +558,26 @@ f 2 4 3
       const st = await wasmEngine.transpileShader(src, "shadertoy")
       expect(st).toContain("void mainImage(")
       expect(st).toContain("iTime")
+
+      const wgsl = `struct U { mvp: mat4x4f, tint: vec4f, time: f32 };
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs(@location(0) position: vec3f) -> @builtin(position) vec4f { return u.mvp * vec4f(position, 1.0); }
+@fragment fn fs(@location(0) uv: vec2f) -> @location(0) vec4f { return u.tint * sin(u.time + uv.x); }`
+      const godotWgsl = await wasmEngine.transpileShader(wgsl, "godot")
+      expect(godotWgsl).toContain("shader_type spatial;")
+      expect(godotWgsl).not.toContain("@fragment")
     })
 
-    it("reflects uniforms and normalizes meshes through the fallback", async () => {
+    it("reflects aligned std140 uniforms and normalizes meshes with unit normals through the fallback", async () => {
       const u = await wasmEngine.reflectUniforms(
-        "@group(0) @binding(0) var<uniform> u_color: vec4f;\n@fragment fn fs_main() -> @location(0) vec4f { return u_color; }",
+        "struct U { gain: f32, u_color: vec4f };\n@group(0) @binding(0) var<uniform> u: U;\n@fragment fn fs_main() -> @location(0) vec4f { return u.u_color * u.gain; }",
         "wgsl"
       )
-      expect(u[0].name).toBe("u_color")
+      expect(u.map((x) => x.name)).toEqual(["gain", "u_color"])
+      expect(u[0].offset).toBe(0)
+      expect(u[0].size).toBe(4)
+      expect(u[1].offset).toBe(16)
+      expect(u[1].size).toBe(16)
 
       const obj = await wasmEngine.normalizeObj("v -5 -5 0\nv 5 -5 0\nv 0 5 0\nf 1 2 3", "test.obj")
       expect(obj.name).toBe("test.obj")
@@ -575,6 +588,7 @@ f 2 4 3
       expect(geo.name).toBe("raw_fallback")
       expect(geo.vertexCount).toBe(3)
       expect(maxRadius(geo.positions)).toBeCloseTo(1.2, 1)
+      expect(Math.hypot(geo.normals[0], geo.normals[1], geo.normals[2])).toBeCloseTo(1, 3)
     })
 
     it("dispose() resets state without hanging", () => {
@@ -838,6 +852,67 @@ describe("WASM fast-path branches in modelLoader / textureBaker", () => {
       const r = await bakePbrMaps({ resolution: 4 })
       expect(Object.keys(r.maps)).toHaveLength(6)
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("WASM bake failed"), expect.any(Error))
+    })
+  })
+
+  describe("parseGLTF world transforms and normal preservation", () => {
+    it("applies node hierarchy world transforms and preserves explicit authored normals", async () => {
+      // Minimal valid binary GLB 2.0 with a single triangle, authored non-flat normals, and a parent+child transform node
+      // Triangle vertices: (0,0,0), (2,0,0), (0,2,0)
+      // Authored normals: (0,0,-1) for each vertex (opposite of default +Z winding)
+      const floats = new Float32Array([
+        0, 0, 0, 2, 0, 0, 0, 2, 0,
+        0, 0, -1, 0, 0, -1, 0, 0, -1,
+      ])
+      const binRaw = new Uint8Array(floats.buffer)
+      const jsonObj = {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ translation: [10, 0, 0], children: [1] }, { mesh: 0, scale: [1, 2, 1] }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1 } }] }],
+        buffers: [{ byteLength: binRaw.byteLength }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+          { buffer: 0, byteOffset: 36, byteLength: 36, target: 34962 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [2, 2, 0] },
+          { bufferView: 1, componentType: 5126, count: 3, type: "VEC3" },
+        ],
+      }
+      const jsonRaw = new TextEncoder().encode(JSON.stringify(jsonObj))
+      const jsonPadLen = (jsonRaw.length + 3) & ~3
+      const binPadLen = (binRaw.length + 3) & ~3
+      const totalLen = 12 + 8 + jsonPadLen + 8 + binPadLen
+      const glb = new ArrayBuffer(totalLen)
+      const view = new DataView(glb)
+      const u8 = new Uint8Array(glb)
+      // GLB header: magic 'glTF', version 2, totalLength
+      view.setUint32(0, 0x46546c67, true)
+      view.setUint32(4, 2, true)
+      view.setUint32(8, totalLen, true)
+      // Chunk 0: JSON (0x4e4f534a), padded with spaces (0x20)
+      view.setUint32(12, jsonPadLen, true)
+      view.setUint32(16, 0x4e4f534a, true)
+      u8.set(jsonRaw, 20)
+      for (let i = jsonRaw.length; i < jsonPadLen; i++) u8[20 + i] = 0x20
+      // Chunk 1: BIN (0x004e4942)
+      const binChunkOffset = 20 + jsonPadLen
+      view.setUint32(binChunkOffset, binPadLen, true)
+      view.setUint32(binChunkOffset + 4, 0x004e4942, true)
+      u8.set(binRaw, binChunkOffset + 8)
+
+      const geo = await parseGLTF(glb, "transformed.glb", "/assets/models/")
+      expect(geo.vertexCount).toBe(3)
+      // Scaled Y is 2x wider than X (0..2 on X, 0..4 on Y) -> Y/X extent ratio is strictly 2.0
+      const minX = Math.min(geo.positions[0], geo.positions[3], geo.positions[6])
+      const maxX = Math.max(geo.positions[0], geo.positions[3], geo.positions[6])
+      const minY = Math.min(geo.positions[1], geo.positions[4], geo.positions[7])
+      const maxY = Math.max(geo.positions[1], geo.positions[4], geo.positions[7])
+      expect((maxY - minY) / (maxX - minX)).toBeCloseTo(2.0, 4)
+      // Explicit authored negative-Z normal must be preserved (not overwritten by computeVertexNormals -> +Z)
+      expect(geo.normals[2]).toBeLessThan(-0.9)
     })
   })
 })

@@ -4,10 +4,13 @@ struct VertexOutput {
 };
 
 struct FXAAParams {
+  inverseVP: vec2<f32>,
   subpix: f32,
   edgeThreshold: f32,
   edgeThresholdMin: f32,
-  padding: f32,
+  padding0: f32,
+  padding1: f32,
+  padding2: f32,
 };
 
 @group(0) @binding(0) var u_sampler: sampler;
@@ -37,20 +40,26 @@ fn rgb2luma(rgb: vec3<f32>) -> f32 {
 
 @fragment
 fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
-  let inverseVP = vec2<f32>(1.0 / 800.0, 1.0 / 600.0);
-  let rgbM = textureSample(u_texture, u_sampler, texCoord).rgb;
+  let texDims = vec2<f32>(textureDimensions(u_texture));
+  let inverseVP = select(1.0 / max(texDims, vec2<f32>(1.0)), params.inverseVP, params.inverseVP.x > 0.0 && params.inverseVP.y > 0.0);
+  let centerSample = textureSampleLevel(u_texture, u_sampler, texCoord, 0.0);
+  let rgbM = centerSample.rgb;
+  let rgbNW = textureSampleLevel(u_texture, u_sampler, texCoord + vec2<f32>(-1.0, -1.0) * inverseVP, 0.0).rgb;
+  let rgbNE = textureSampleLevel(u_texture, u_sampler, texCoord + vec2<f32>( 1.0, -1.0) * inverseVP, 0.0).rgb;
+  let rgbSW = textureSampleLevel(u_texture, u_sampler, texCoord + vec2<f32>(-1.0,  1.0) * inverseVP, 0.0).rgb;
+  let rgbSE = textureSampleLevel(u_texture, u_sampler, texCoord + vec2<f32>( 1.0,  1.0) * inverseVP, 0.0).rgb;
   let lumaM = rgb2luma(rgbM);
-  let lumaNW = rgb2luma(textureSample(u_texture, u_sampler, texCoord + vec2<f32>(-1.0, -1.0) * inverseVP).rgb);
-  let lumaNE = rgb2luma(textureSample(u_texture, u_sampler, texCoord + vec2<f32>( 1.0, -1.0) * inverseVP).rgb);
-  let lumaSW = rgb2luma(textureSample(u_texture, u_sampler, texCoord + vec2<f32>(-1.0,  1.0) * inverseVP).rgb);
-  let lumaSE = rgb2luma(textureSample(u_texture, u_sampler, texCoord + vec2<f32>( 1.0,  1.0) * inverseVP).rgb);
+  let lumaNW = rgb2luma(rgbNW);
+  let lumaNE = rgb2luma(rgbNE);
+  let lumaSW = rgb2luma(rgbSW);
+  let lumaSE = rgb2luma(rgbSE);
 
   let lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
   let lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
   let lumaRange = lumaMax - lumaMin;
 
   if (lumaRange < max(params.edgeThresholdMin, lumaMax * params.edgeThreshold)) {
-    return vec4<f32>(rgbM, 1.0);
+    return vec4<f32>(rgbM, centerSample.a);
   }
 
   var dir = vec2<f32>(
@@ -63,18 +72,17 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
   dir = min(vec2<f32>(8.0), max(vec2<f32>(-8.0), dir * rcpDirMin)) * inverseVP;
 
   let rgbA = 0.5 * (
-    textureSample(u_texture, u_sampler, texCoord + dir * (1.0 / 3.0 - 0.5)).rgb +
-    textureSample(u_texture, u_sampler, texCoord + dir * (2.0 / 3.0 - 0.5)).rgb
+    textureSampleLevel(u_texture, u_sampler, texCoord + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
+    textureSampleLevel(u_texture, u_sampler, texCoord + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
   );
   let rgbB = rgbA * 0.5 + 0.25 * (
-    textureSample(u_texture, u_sampler, texCoord + dir * (0.0 / 3.0 - 0.5)).rgb +
-    textureSample(u_texture, u_sampler, texCoord + dir * (3.0 / 3.0 - 0.5)).rgb
+    textureSampleLevel(u_texture, u_sampler, texCoord + dir * (0.0 / 3.0 - 0.5), 0.0).rgb +
+    textureSampleLevel(u_texture, u_sampler, texCoord + dir * (3.0 / 3.0 - 0.5), 0.0).rgb
   );
 
   let lumaB = rgb2luma(rgbB);
-  if (lumaB < lumaMin || lumaB > lumaMax) {
-    return vec4<f32>(rgbA, 1.0);
-  } else {
-    return vec4<f32>(rgbB, 1.0);
-  }
+  let edgeRgb = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+  let avgNeighbors = (rgbNW + rgbNE + rgbSW + rgbSE) * 0.25;
+  let subpixBlend = clamp(abs(rgb2luma(avgNeighbors) - lumaM) / max(lumaRange, 0.0001), 0.0, 1.0) * clamp(params.subpix, 0.0, 1.0) * 0.5;
+  return vec4<f32>(mix(edgeRgb, avgNeighbors, subpixBlend), centerSample.a);
 }

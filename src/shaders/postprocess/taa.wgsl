@@ -4,10 +4,18 @@ struct VertexOutput {
 };
 
 struct TAAParams {
+  texelSize: vec2<f32>,
   feedbackMin: f32,
   feedbackMax: f32,
   motionScale: f32,
-  padding: f32,
+  historyValid: f32,
+  padding0: f32,
+  padding1: f32,
+};
+
+struct TAAOut {
+  @location(0) color: vec4<f32>,
+  @location(1) history: vec4<f32>,
 };
 
 @group(0) @binding(0) var u_sampler: sampler;
@@ -51,12 +59,13 @@ fn YCoCgToRGB(ycocg: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
-  let texelSize = vec2<f32>(1.0 / 800.0, 1.0 / 600.0);
-  let currentColor = textureSample(u_texture, u_sampler, texCoord);
-  let motion = textureSample(u_motionTexture, u_sampler, texCoord).xy * params.motionScale;
+fn fragment_main(@location(0) texCoord: vec2<f32>) -> TAAOut {
+  let texDims = vec2<f32>(textureDimensions(u_texture));
+  let texelSize = select(1.0 / max(texDims, vec2<f32>(1.0)), params.texelSize, params.texelSize.x > 0.0 && params.texelSize.y > 0.0);
+  let currentColor = textureSampleLevel(u_texture, u_sampler, texCoord, 0.0);
+  let motion = textureSampleLevel(u_motionTexture, u_sampler, texCoord, 0.0).xy * params.motionScale;
   let historyUV = texCoord - motion;
-  let historyColor = textureSample(u_historyTexture, u_sampler, historyUV);
+  let historyColor = textureSampleLevel(u_historyTexture, u_sampler, clamp(historyUV, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
 
   var minColor = RGBToYCoCg(currentColor.rgb);
   var maxColor = minColor;
@@ -64,20 +73,26 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
   for (var y = -1; y <= 1; y = y + 1) {
     for (var x = -1; x <= 1; x = x + 1) {
       let offset = vec2<f32>(f32(x), f32(y)) * texelSize;
-      let neighbor = RGBToYCoCg(textureSample(u_texture, u_sampler, texCoord + offset).rgb);
+      let neighbor = RGBToYCoCg(textureSampleLevel(u_texture, u_sampler, texCoord + offset, 0.0).rgb);
       minColor = min(minColor, neighbor);
       maxColor = max(maxColor, neighbor);
     }
   }
 
-  let historyYCoCg = clamp(RGBToYCoCg(historyColor.rgb), minColor, maxColor);
+  let finiteHistory = all(abs(historyColor.rgb) < vec3<f32>(1.0e4));
+  let safeHistory = select(currentColor.rgb, historyColor.rgb, finiteHistory);
+  let historyYCoCg = clamp(RGBToYCoCg(safeHistory), minColor, maxColor);
   let clampedHistory = YCoCgToRGB(historyYCoCg);
 
-  var blendWeight = clamp(params.feedbackMax, 0.8, 0.98);
-  if (!(historyUV.x >= 0.0 && historyUV.x <= 1.0 && historyUV.y >= 0.0 && historyUV.y <= 1.0)) {
+  let velocityWeight = clamp(length(motion) * 10.0, 0.0, 1.0);
+  var blendWeight = clamp(mix(params.feedbackMax, params.feedbackMin, velocityWeight), 0.0, 0.98);
+  if (params.historyValid < 0.5 || !finiteHistory || !(historyUV.x >= 0.0 && historyUV.x <= 1.0 && historyUV.y >= 0.0 && historyUV.y <= 1.0)) {
     blendWeight = 0.0;
   }
 
   let finalColor = mix(currentColor.rgb, clampedHistory, blendWeight);
-  return vec4<f32>(finalColor, currentColor.a);
+  var out: TAAOut;
+  out.color = vec4<f32>(finalColor, currentColor.a);
+  out.history = vec4<f32>(finalColor, 1.0);
+  return out;
 }

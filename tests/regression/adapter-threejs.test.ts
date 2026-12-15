@@ -201,4 +201,170 @@ describe("ThreeJSAdapter GLSL3 #version handling (w4-three-version)", () => {
     expect(err).toContain("Fragment shader error")
     expect(err).toContain("ERROR: 0:4:")
   })
+
+  it("defaultVertexShader exports GLSL3 canonical and legacy varyings without redeclaring attributes or #version", () => {
+    const vs = a.defaultVertexShader as string
+    expect(vs).not.toContain("#version")
+    expect(vs).not.toMatch(/\bin\s+vec[23]\s+(position|normal|uv)\s*;/)
+    expect(vs).toContain("out vec3 v_world_pos;")
+    expect(vs).toContain("out vec3 v_normal;")
+    expect(vs).toContain("out vec2 v_uv;")
+    expect(vs).toContain("out vec3 vNormal;")
+    expect(vs).toContain("out vec2 vUv;")
+  })
+
+  it("tracks lastCustomTextureSrc in updateEnvironment and falls back to procedural canvas on load error", () => {
+    const loadSpy = vi.spyOn(THREE.TextureLoader.prototype, "load").mockImplementation(
+      (_url: string, onLoad?: (tex: THREE.Texture) => void, _onProgress?: any, _onError?: (err: unknown) => void) => {
+        const tex = new THREE.Texture()
+        onLoad?.(tex)
+        return tex
+      },
+    )
+    const baseEnv = {
+      enabled: true,
+      preset: "custom" as const,
+      intensity: 1,
+      exposure: 1,
+      rotation: 0,
+      showBackground: false,
+      customTextureSrc: "data:image/png;base64,AAA",
+    }
+    adapter.updateEnvironment(baseEnv)
+    adapter.updateEnvironment({ ...baseEnv, intensity: 1.5 })
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    // Switching customTextureSrc reloads the texture
+    adapter.updateEnvironment({ ...baseEnv, customTextureSrc: "data:image/png;base64,BBB" })
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    // Error callback falls back to procedural generateEnvironmentCanvas
+    const origCreateElement = document.createElement.bind(document)
+    const createElSpy = vi.spyOn(document, "createElement").mockImplementation(((tag: string, ...args: any[]) => {
+      const el: any = origCreateElement(tag, ...args)
+      if (tag === "canvas") {
+        const origGetCtx = el.getContext?.bind(el)
+        el.getContext = (type: string, opts?: any) =>
+          type === "2d"
+            ? { createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {} }
+            : origGetCtx?.(type, opts) ?? null
+      }
+      return el
+    }) as any)
+    try {
+      loadSpy.mockImplementationOnce((_url: string, _onLoad?: any, _onProgress?: any, onError?: (err: unknown) => void) => {
+        onError?.(new Error("network fail"))
+        return new THREE.Texture()
+      })
+      adapter.updateEnvironment({ ...baseEnv, customTextureSrc: "data:image/png;base64,ERR" })
+      expect(a.scene.environment).toBeInstanceOf(THREE.CanvasTexture)
+    } finally {
+      createElSpy.mockRestore()
+    }
+  })
+
+  it("setRenderQueue(null) and setRenderQueue([]) clear post-process state and loaded textures", async () => {
+    useProjectStore.setState({ textureResources: [{ id: "t1", name: "t1", src: "blob:t1" }] })
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob(["x"]) })))
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 2, height: 2, close() {} })))
+    adapter.setRenderQueue([
+      { type: "mesh", id: "m", geometry: "cube" },
+      { type: "texture", id: "t1", binding: 0 },
+      { type: "postprocess", id: "pp1", pass: "vignette", uniforms: { intensity: 0.5 } },
+    ] as any)
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    expect(a.hasPostProcess).toBe(true)
+    expect(a.postSteps.length).toBeGreaterThan(0)
+    expect(a.loadedTextures.size).toBeGreaterThan(0)
+
+    adapter.setRenderQueue([])
+    expect(a.hasPostProcess).toBe(false)
+    expect(a.postSteps).toHaveLength(0)
+    expect(a.loadedTextures.size).toBe(0)
+    expect(a.textureBindings).toEqual({})
+
+    adapter.setRenderQueue(queue("bloom"))
+    expect(a.hasPostProcess).toBe(true)
+    adapter.setRenderQueue(null)
+    expect(a.hasPostProcess).toBe(false)
+    expect(a.postSteps).toHaveLength(0)
+    vi.unstubAllGlobals()
+  })
+
+  it("binds u_camera_pos, u_view_matrix, and u_proj_matrix in renderFrame and renderToTarget", async () => {
+    const camFrag = [
+      "#version 300 es",
+      "precision highp float;",
+      "uniform vec3 u_camera_pos;",
+      "uniform mat4 u_view_matrix;",
+      "uniform mat4 u_proj_matrix;",
+      "out vec4 fragColor;",
+      "void main() { fragColor = vec4(u_camera_pos, 1.0); }",
+    ].join("\n")
+    adapter.recompileShader(camFrag)
+    adapter.renderFrame(16, 16)
+    const matU = a.material.uniforms
+    expect(matU.u_camera_pos.value).toBeInstanceOf(THREE.Vector3)
+    expect(matU.u_camera_pos.value.length()).toBeGreaterThan(0)
+    expect(matU.u_view_matrix.value).toBeInstanceOf(THREE.Matrix4)
+    expect(matU.u_proj_matrix.value).toBeInstanceOf(THREE.Matrix4)
+
+    a.renderer.readRenderTargetPixels = vi.fn((_t: unknown, _x: number, _y: number, _w: number, _h: number, buf: Uint8Array) => buf.fill(1))
+    await adapter.renderToTarget({ nodeId: "cam-preview", source: { glsl: camFrag }, width: 8, height: 8 })
+    const previewMat = [...a.previewMaterials.values()].at(-1) as THREE.ShaderMaterial
+    expect(previewMat.uniforms.u_camera_pos.value).toBeInstanceOf(THREE.Vector3)
+    expect(previewMat.uniforms.u_camera_pos.value.length()).toBeGreaterThan(0)
+    expect(previewMat.uniforms.u_view_matrix.value).toBeInstanceOf(THREE.Matrix4)
+    expect(previewMat.uniforms.u_proj_matrix.value).toBeInstanceOf(THREE.Matrix4)
+  })
+
+  it("triggers loadFx when fidelity/postprocess settings are updated via adapter setters", async () => {
+    const loadFxSpy = vi.spyOn(a, "loadFx")
+    adapter.setPostProcessEnabled("ssr", true)
+    adapter.updateSSRSettings({ maxSteps: 32 })
+    adapter.updateDoFSettings({ enabled: true, focalDistance: 6 })
+    adapter.updateSSAOSettings({ enabled: true, radius: 0.8 })
+    adapter.setAntiAliasingMode("taa")
+    expect(loadFxSpy).toHaveBeenCalledTimes(5)
+    await a.whenFidelityReady()
+    expect(a.taaPass).toBeTruthy()
+  })
+
+  it("registers webglcontextlost/restored listeners and removes them on dispose before forceContextLoss", () => {
+    const canvas = env.createCanvas() as any
+    const localAdapter = new ThreeJSAdapter()
+    localAdapter.setExternalLoopDriven(true)
+    return localAdapter.mount(canvas).then(() => {
+      const preventDefault = vi.fn()
+      canvas.dispatchEvent({ type: "webglcontextlost", preventDefault })
+      expect(preventDefault).toHaveBeenCalledTimes(1)
+      expect(useProjectStore.getState().deviceLost).toBe(true)
+
+      canvas.dispatchEvent({ type: "webglcontextrestored" })
+      expect(useProjectStore.getState().deviceLost).toBe(false)
+
+      const removeSpy = vi.spyOn(canvas, "removeEventListener")
+      const r = (localAdapter as any).renderer
+      localAdapter.dispose()
+      expect(removeSpy).toHaveBeenCalledWith("webglcontextlost", expect.any(Function))
+      expect(removeSpy).toHaveBeenCalledWith("webglcontextrestored", expect.any(Function))
+      expect(r.forceContextLoss).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it("resetUniformCache clears cached uniform slots and dispose resets adapter caches", () => {
+    adapter.updateUniform("u_test", { type: "float", value: 2.5 })
+    expect(a.cachedUniformValues.size).toBeGreaterThan(0)
+    adapter.resetUniformCache()
+    expect(a.cachedUniformValues.size).toBe(0)
+
+    adapter.updateUniform("u_test2", { type: "float", value: 1.0 })
+    a.lastCustomTextureSrc = "blob:sky"
+    a.lastQueue = [{ type: "mesh", geometry: "cube" }]
+    adapter.dispose()
+    expect(a.cachedUniformValues.size).toBe(0)
+    expect(a.lastCustomTextureSrc).toBeUndefined()
+    expect(a.lastQueue).toBeNull()
+    expect(a.fxModules).toEqual({})
+  })
 })

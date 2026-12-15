@@ -34,9 +34,37 @@ const csvEnv = (name) => (process.env[name] || "").split(",").map((v) => v.trim(
 
 // AI proxy: cloud providers over https, plus the two local runtimes on their well-known ports only (an any-port
 // localhost allowance is SSRF into whatever else listens locally). Extra ports: SHADER_STUDIO_PROXY_LOCAL_PORTS.
-const ALLOWED_AI_HOSTS = new Set(["api.anthropic.com", "generativelanguage.googleapis.com", "api.openai.com"])
+const ALLOWED_AI_HOSTS = new Set([
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+  "api.openai.com",
+  "openrouter.ai",
+])
 const LOCAL_AI_HOSTS = new Set(["localhost", "127.0.0.1"])
 const DEFAULT_LOCAL_AI_PORTS = ["11434", "1234", "8080"] // Ollama, LM Studio, the app's default custom endpoint
+
+function normalizeProxyHeaders(rawHeaders, method) {
+  const out = {}
+  const seenLower = new Set()
+  const add = (key, val) => {
+    if (typeof key !== "string" || val === undefined || val === null) return
+    const lower = key.toLowerCase()
+    if (lower === "host" || lower === "content-length" || lower === "connection") return
+    seenLower.add(lower)
+    out[key] = String(val)
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (const entry of rawHeaders) {
+      if (Array.isArray(entry) && entry.length >= 2) add(entry[0], entry[1])
+    }
+  } else if (rawHeaders && typeof rawHeaders === "object") {
+    for (const [key, val] of Object.entries(rawHeaders)) add(key, val)
+  }
+  if (method === "POST" && !seenLower.has("content-type")) {
+    out["Content-Type"] = "application/json"
+  }
+  return out
+}
 
 /**
  * Validates whether an origin is allowed by the strict CORS policy.
@@ -59,15 +87,15 @@ export function isSafePath(targetPath, rootDir) {
   if (!rootDir || typeof rootDir !== "string") return false
   if (targetPath.includes("\0")) return false // Null byte injection rejection
 
-  const isWindows = process.platform === "win32"
-  // A drive path ("C:\x") is an escape attempt off Windows, where resolve() would keep it inside root.
-  if (!isWindows && /^[a-zA-Z]:/.test(targetPath)) return false
-
   const resolvedRoot = resolve(rootDir)
-  // Treat "\" as a separator on every OS, so "..\x" can't slip past POSIX resolve().
-  const resolvedTarget = resolve(resolvedRoot, targetPath.replaceAll("\\", "/"))
+  // Treat "\" as a separator on every OS: POSIX resolve() leaves "..\x" as one segment, which would
+  // pass the prefix check here yet escape the root once the path reaches Windows.
+  // Likewise POSIX reads "C:\x" as a relative name, so drive-letter paths are refused outright there.
+  if (process.platform !== "win32" && /^[a-zA-Z]:/.test(targetPath)) return false
+  const resolvedTarget = resolve(resolvedRoot, targetPath.replace(/\\/g, "/"))
   const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep
 
+  const isWindows = process.platform === "win32"
   const normTarget = isWindows ? resolvedTarget.toLowerCase() : resolvedTarget
   const normRoot = isWindows ? resolvedRoot.toLowerCase() : resolvedRoot
   const normPrefix = isWindows ? rootPrefix.toLowerCase() : rootPrefix
@@ -229,7 +257,14 @@ export function createBridgeServer(options = {}) {
     }
 
     const host = req.headers.host || `localhost:${port}`
-    const url = new URL(req.url, `http://${host}`)
+    let url
+    try {
+      url = new URL(req.url, `http://${host}`)
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: "Bad Request: invalid URL" }))
+      return
+    }
 
     // 2. Unauthenticated liveness probe (reveals nothing) + token-gated status
     if (url.pathname === "/api/health" && req.method === "GET") {
@@ -309,7 +344,7 @@ export function createBridgeServer(options = {}) {
     }
 
     // 4. Enforce mandatory authentication on RPC endpoints
-    const protectedPaths = ["/api/agent/execute", "/api/agent/capture", "/api/ai/proxy"]
+    const protectedPaths = ["/api/agent/execute", "/api/agent/capture", "/api/agent/tool", "/api/ai/proxy"]
     if (protectedPaths.includes(url.pathname)) {
       const providedToken = extractToken(req, url)
       if (!providedToken) {
@@ -328,9 +363,9 @@ export function createBridgeServer(options = {}) {
       const payload = await readBodyJson(req, res)
       if (!payload) return
 
-      if (!payload.source) {
+      if (typeof payload.source !== "string" || !payload.source) {
         res.writeHead(400, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Missing required 'source' field in JSON body" }))
+        res.end(JSON.stringify({ error: "Missing or invalid required 'source' string field in JSON body" }))
         return
       }
 
@@ -359,6 +394,7 @@ export function createBridgeServer(options = {}) {
         uniforms: payload.uniforms,
         captureSnapshot: payload.captureSnapshot !== false,
         snapshotOptions: payload.snapshotOptions,
+        ...(typeof payload.dryRun === "boolean" ? { dryRun: payload.dryRun } : {}),
       }
 
       const timer = setTimeout(() => {
@@ -368,6 +404,71 @@ export function createBridgeServer(options = {}) {
           res.end(JSON.stringify({ error: "Timed out waiting for Shader Studio render response" }))
         }
       }, 10000)
+
+      pendingRequests.set(id, {
+        resolve: (result) => {
+          clearTimeout(timer)
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(JSON.stringify(result))
+        },
+        reject: (statusCode, message) => {
+          clearTimeout(timer)
+          res.writeHead(statusCode, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: message }))
+        },
+      })
+
+      const serialized = JSON.stringify(msg)
+      for (const client of browserClients) {
+        client.send(serialized)
+      }
+      return
+    }
+
+    if (url.pathname === "/api/agent/tool" && req.method === "POST") {
+      const payload = await readBodyJson(req, res)
+      if (!payload) return
+
+      if (typeof payload.name !== "string" || !payload.name.trim()) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Missing or invalid required 'name' string field in JSON body" }))
+        return
+      }
+
+      if (
+        payload.arguments !== undefined &&
+        (typeof payload.arguments !== "object" || payload.arguments === null || Array.isArray(payload.arguments))
+      ) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Invalid 'arguments' field: expected JSON object" }))
+        return
+      }
+
+      if (browserClients.size === 0) {
+        res.writeHead(503, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            error: "No Shader Studio client connected in browser. Open http://localhost:5173 first.",
+          })
+        )
+        return
+      }
+
+      const id = "tool_" + crypto.randomUUID()
+      const msg = {
+        type: "agent:tool_request",
+        id,
+        name: payload.name.trim(),
+        arguments: payload.arguments || {},
+      }
+
+      const timer = setTimeout(() => {
+        if (pendingRequests.has(id)) {
+          pendingRequests.delete(id)
+          res.writeHead(504, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: "Timed out waiting for Shader Studio tool result" }))
+        }
+      }, 15000)
 
       pendingRequests.set(id, {
         resolve: (result) => {
@@ -434,17 +535,93 @@ export function createBridgeServer(options = {}) {
       return
     }
 
+    if (url.pathname === "/api/agent/tool" && req.method === "POST") {
+      const payload = await readBodyJson(req, res)
+      if (!payload) return
+
+      if (typeof payload.name !== "string" || !payload.name.trim()) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Missing or invalid required 'name' string field in JSON body" }))
+        return
+      }
+
+      if (
+        payload.arguments !== undefined &&
+        (typeof payload.arguments !== "object" || payload.arguments === null || Array.isArray(payload.arguments))
+      ) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Invalid 'arguments' field: expected JSON object" }))
+        return
+      }
+
+      if (browserClients.size === 0) {
+        res.writeHead(503, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            error: "No Shader Studio client connected in browser. Open http://localhost:5173 first.",
+          })
+        )
+        return
+      }
+
+      const id = "tool_" + crypto.randomUUID()
+      const msg = {
+        type: "agent:tool_request",
+        id,
+        name: payload.name.trim(),
+        arguments: payload.arguments || {},
+      }
+
+      const timer = setTimeout(() => {
+        if (pendingRequests.has(id)) {
+          pendingRequests.delete(id)
+          res.writeHead(504, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: "Timed out waiting for Shader Studio tool result" }))
+        }
+      }, 15000)
+
+      pendingRequests.set(id, {
+        resolve: (result) => {
+          clearTimeout(timer)
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(JSON.stringify(result))
+        },
+        reject: (statusCode, message) => {
+          clearTimeout(timer)
+          res.writeHead(statusCode, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: message }))
+        },
+      })
+
+      const serialized = JSON.stringify(msg)
+      for (const client of browserClients) {
+        client.send(serialized)
+      }
+      return
+    }
+
     if (url.pathname === "/api/ai/proxy" && req.method === "POST") {
       const payload = await readBodyJson(req, res)
       if (!payload) return
 
       const targetUrl = payload.targetUrl
-      const headers = payload.headers || {}
       const data = payload.body
+      const method =
+        payload.method === undefined
+          ? "POST"
+          : typeof payload.method === "string"
+            ? payload.method.toUpperCase()
+            : ""
 
-      if (!targetUrl) {
+      if (!targetUrl || typeof targetUrl !== "string") {
         res.writeHead(400, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ error: "Missing required 'targetUrl'" }))
+        return
+      }
+
+      if (method !== "GET" && method !== "POST") {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Unsupported proxy method. Allowed: GET, POST" }))
         return
       }
 
@@ -462,23 +639,59 @@ export function createBridgeServer(options = {}) {
         return
       }
 
-      try {
-        const fetchResponse = await fetch(targetUrl, {
-          method: "POST",
-          redirect: "manual", // a 3xx must not bounce an allowed host to an internal address
-          headers: {
-            "Content-Type": "application/json",
-            ...headers,
-          },
-          body: typeof data === "string" ? data : JSON.stringify(data),
-        })
+      const normalizedHeaders = normalizeProxyHeaders(payload.headers, method)
+      const fetchInit = {
+        method,
+        redirect: "manual", // a 3xx must not bounce an allowed host to an internal address
+        signal: AbortSignal.timeout(120_000),
+        headers: normalizedHeaders,
+      }
+      if (method !== "GET" && data !== undefined) {
+        fetchInit.body = typeof data === "string" ? data : JSON.stringify(data)
+      }
 
-        const text = await fetchResponse.text()
-        res.writeHead(fetchResponse.status, { "Content-Type": "application/json" })
-        res.end(text)
+      try {
+        const fetchResponse = await fetch(targetUrl, fetchInit)
+        const upstreamContentType = fetchResponse.headers.get("content-type")
+        const respHeaders = {}
+        if (upstreamContentType) {
+          respHeaders["Content-Type"] = upstreamContentType
+        }
+        if (upstreamContentType && upstreamContentType.toLowerCase().includes("text/event-stream")) {
+          respHeaders["Cache-Control"] = "no-cache"
+        }
+        res.writeHead(fetchResponse.status, respHeaders)
+
+        if (!fetchResponse.body) {
+          res.end()
+          return
+        }
+
+        const reader = fetchResponse.body.getReader()
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (value && value.byteLength > 0) {
+              const ok = res.write(value)
+              if (!ok) {
+                await new Promise((resolveDrain) => res.once("drain", resolveDrain))
+              }
+            }
+          }
+          res.end()
+        } catch {
+          try { await reader.cancel() } catch { /* ignore */ }
+          if (!res.writableEnded) res.end()
+        }
       } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: `Proxy failed: ${err.message}` }))
+        if (!res.headersSent) {
+          const status = err && err.name === "TimeoutError" ? 504 : 500
+          res.writeHead(status, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: `Proxy failed: ${err.message}` }))
+        } else if (!res.writableEnded) {
+          res.end()
+        }
       }
       return
     }
@@ -503,7 +716,14 @@ export function createBridgeServer(options = {}) {
     // connects with ?nonce= only and sends {type:"auth", token} after it has verified our hello proof, so a port squatter
     // never sees the token.
     const host = req.headers.host || `localhost:${port}`
-    const url = new URL(req.url, `http://${host}`)
+    let url
+    try {
+      url = new URL(req.url, `http://${host}`)
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+      socket.destroy()
+      return
+    }
     const providedToken = extractToken(req, url)
 
     if (!providedToken && url.searchParams.get("nonce")) {
@@ -544,7 +764,7 @@ export function createBridgeServer(options = {}) {
           if (isSafePath(fullPath, root)) {
             files.push(...getShaderFiles(fullPath, root))
           }
-        } else if (SHADER_EXTENSIONS.includes(extname(entry.name))) {
+        } else if (SHADER_EXTENSIONS.includes(extname(entry.name).toLowerCase())) {
           if (isSafePath(fullPath, root)) {
             files.push(fullPath)
           }
@@ -572,7 +792,13 @@ export function createBridgeServer(options = {}) {
 
   wss.on("connection", (ws, req) => {
     const host = req.headers.host || `localhost:${port}`
-    const url = new URL(req.url, `http://${host}`)
+    let url
+    try {
+      url = new URL(req.url, `http://${host}`)
+    } catch {
+      ws.close(1008, "Bad Request: invalid URL")
+      return
+    }
     const isAgent = url.searchParams.get("role") === "agent"
 
     // Handshake proof: lets the client verify this server really knows the token before it sends the token or trusts pushed source.
@@ -632,8 +858,26 @@ export function createBridgeServer(options = {}) {
           return
         }
 
-        // If an external agent sends an execute/capture request over WebSocket
-        if ((data.type === "agent:execute" || data.type === "agent:capture" || data.type === "agent:diagnostics") && isAgent) {
+        if (data.type === "agent:tool_result" && data.id) {
+          const pending = pendingRequests.get(data.id)
+          if (pending) {
+            pendingRequests.delete(data.id)
+            pending.resolve(data.result ?? data)
+          }
+          for (const agent of agentClients) {
+            agent.send(JSON.stringify(data))
+          }
+          return
+        }
+
+        // If an external agent sends an execute/capture/tool request over WebSocket
+        if (
+          (data.type === "agent:execute" ||
+            data.type === "agent:capture" ||
+            data.type === "agent:diagnostics" ||
+            data.type === "agent:tool_request") &&
+          isAgent
+        ) {
           for (const client of browserClients) {
             client.send(JSON.stringify(data))
           }
@@ -668,7 +912,7 @@ export function createBridgeServer(options = {}) {
     try {
       watcher = watch(directory, { recursive: true }, (event, filename) => {
         if (!filename) return
-        const ext = extname(filename)
+        const ext = extname(filename).toLowerCase()
         if (!SHADER_EXTENSIONS.includes(ext)) return
         if (!isSafePath(filename, directory)) return
         const fullPath = join(directory, filename)
@@ -734,7 +978,16 @@ const isDirectRun =
 if (isDirectRun && process.env.NODE_ENV !== "test") {
   const args = process.argv.slice(2)
   const portArgIndex = args.indexOf("--port")
-  const parsedPort = portArgIndex !== -1 ? parseInt(args[portArgIndex + 1], 10) : 8642
+  let parsedPort = 8642
+  if (portArgIndex !== -1) {
+    const rawPort = args[portArgIndex + 1]
+    const n = rawPort !== undefined && /^\d+$/.test(rawPort) ? Number(rawPort) : NaN
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      console.error(`[bridge] Invalid --port value: ${rawPort ?? "(missing)"}`)
+      process.exit(1)
+    }
+    parsedPort = n
+  }
 
   const tokenArgIndex = args.indexOf("--token")
   const parsedToken = tokenArgIndex !== -1 ? args[tokenArgIndex + 1] : undefined

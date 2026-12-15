@@ -22,6 +22,8 @@ export interface ErrorBoundaryState {
 }
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  private isComponentMounted = false
+
   constructor(props: ErrorBoundaryProps) {
     super(props)
     this.state = {
@@ -32,18 +34,28 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     }
   }
 
+  componentDidMount(): void {
+    this.isComponentMounted = true
+  }
+
+  componentWillUnmount(): void {
+    this.isComponentMounted = false
+  }
+
   static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return { hasError: true, error }
   }
 
-  private safeSetState(updater: Partial<ErrorBoundaryState>): void {
-    const isMounted = typeof (this as any).updater?.isMounted === "function"
-      ? (this as any).updater.isMounted(this)
-      : (this as any)._reactInternals !== undefined
-    if (isMounted) {
+  private safeSetState(
+    updater:
+      | Partial<ErrorBoundaryState>
+      | ((prevState: ErrorBoundaryState) => Partial<ErrorBoundaryState>)
+  ): void {
+    if (this.isComponentMounted) {
       this.setState(updater as any)
     } else {
-      this.state = { ...this.state, ...updater }
+      const patch = typeof updater === "function" ? updater(this.state) : updater
+      this.state = { ...this.state, ...patch }
     }
   }
 
@@ -68,7 +80,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   toggleDetails = (): void => {
-    this.safeSetState({ showDetails: !this.state.showDetails })
+    this.safeSetState((prev) => ({ showDetails: !prev.showDetails }))
   }
 
   render(): React.ReactNode {

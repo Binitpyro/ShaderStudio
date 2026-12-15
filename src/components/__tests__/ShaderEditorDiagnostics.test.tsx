@@ -101,8 +101,23 @@ describe("Monaco Editor Diagnostics & Markers (R3)", () => {
     expect(line).toBe(25)
   })
 
-  it("clears markers with empty array when lastCompileError is resolved to null", () => {
+    it("clears markers with empty array when lastCompileError is resolved to null", () => {
     mockMonaco.editor.setModelMarkers(mockModel, COMPILER_MARKER_OWNER, [])
     expect(capturedMarkers).toEqual([])
+  })
+
+  it("keeps unkeyworded error bound to its originating tab across tab switches", async () => {
+    const { getErrorTargetTab, doesTabMatch } = await import("@/components/ShaderEditor")
+    useProjectStore.setState({
+      activeBackend: "webgl2",
+      activeEditorTab: "vertex",
+    })
+    // Error occurs on vertex without an explicit "Vertex shader" prefix
+    const recordedErrorTab = getErrorTargetTab(":10:4 error: bad expression", "vertex", "webgl2")
+    expect(recordedErrorTab).toBe("vertex")
+
+    // Switching to fragment tab must NOT match the recorded vertex error tab
+    expect(doesTabMatch(recordedErrorTab, "fragment", "webgl2")).toBe(false)
+    expect(doesTabMatch(recordedErrorTab, "vertex", "webgl2")).toBe(true)
   })
 })

@@ -61,11 +61,8 @@ export function validateMathExpression(
     }
   }
 
-  // 2. Tokenize expression
-  // Operators: +, -, *, /, %, (, ), ,, .
-  // Numbers: digits with optional decimals
-  // Identifiers: [a-zA-Z_][a-zA-Z0-9_]*
-  const tokenRegex = /\s*([0-9]+\.?[0-9]*|\.[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*|\+\+|--|[-+*/%,()]|\.|\S)\s*/g
+  // 2. Tokenize expression (supports integer, decimal, and scientific notation literals)
+  const tokenRegex = /\s*([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?|[a-zA-Z_][a-zA-Z0-9_]*|\+\+|--|[-+*/%,()]|\.|\S)\s*/g
   const tokens: string[] = []
   let match: RegExpExecArray | null
 
@@ -73,16 +70,18 @@ export function validateMathExpression(
     tokens.push(match[1])
   }
 
-  // 3. Operator syntax checks
+  // 3. Operator, delimiter, and function grammar checks
   const binaryOps = new Set(["+", "-", "*", "/", "%"])
   const allowedPunctuation = new Set(["(", ")", ",", "."])
   const referencedInputs: string[] = []
   const inputSet = new Set([...MATH_GLOBALS_WHITELIST, ...declaredInputs])
+  const isNumberTok = (t: string) => /^[0-9]/.test(t) || /^\.[0-9]/.test(t)
+  const isIdentTok = (t: string) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t)
 
-  // Check starting with binary operator
+  // Check starting / ending tokens
   if (tokens.length > 0) {
     const first = tokens[0]
-    if (first === "*" || first === "/" || first === "%") {
+    if (first === "*" || first === "/" || first === "%" || first === ",") {
       return {
         isValid: false,
         error: `Expression cannot start with operator '${first}'.`,
@@ -91,7 +90,7 @@ export function validateMathExpression(
       }
     }
     const last = tokens[tokens.length - 1]
-    if (binaryOps.has(last)) {
+    if (binaryOps.has(last) || last === ",") {
       return {
         isValid: false,
         error: `Expression cannot end with an operator '${last}'.`,
@@ -109,16 +108,19 @@ export function validateMathExpression(
     }
   }
 
+  const parenStack: Array<{ isCall: boolean }> = []
+
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]
+    const prevTok = tokens[i - 1]
     const nextTok = tokens[i + 1]
 
     // Check for illegal characters or unhandled tokens
     if (
       !binaryOps.has(tok) &&
       !allowedPunctuation.has(tok) &&
-      !(/^[0-9]/.test(tok) || /^\.[0-9]/.test(tok)) &&
-      !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tok)
+      !isNumberTok(tok) &&
+      !isIdentTok(tok)
     ) {
       return {
         isValid: false,
@@ -126,6 +128,74 @@ export function validateMathExpression(
         tokens,
         referencedInputs: [],
       }
+    }
+
+    if (tok === "(") {
+      const isCall = Boolean(prevTok && isIdentTok(prevTok))
+      if (nextTok === ")") {
+        return {
+          isValid: false,
+          error: "Empty parentheses '()' are not allowed.",
+          tokens,
+          referencedInputs: [],
+        }
+      }
+      if (nextTok === "*" || nextTok === "/" || nextTok === "%") {
+        return {
+          isValid: false,
+          error: `Unexpected operator '${nextTok}' after '('.`,
+          tokens,
+          referencedInputs: [],
+        }
+      }
+      parenStack.push({ isCall })
+      continue
+    }
+
+    if (tok === ")") {
+      parenStack.pop()
+      if (
+        nextTok &&
+        (nextTok === "(" || isNumberTok(nextTok) || isIdentTok(nextTok))
+      ) {
+        return {
+          isValid: false,
+          error: `Unexpected adjacent token '${nextTok}' after ')'. Missing operator?`,
+          tokens,
+          referencedInputs: [],
+        }
+      }
+      continue
+    }
+
+    if (tok === ",") {
+      const top = parenStack[parenStack.length - 1]
+      if (!top || !top.isCall) {
+        return {
+          isValid: false,
+          error: "Commas are only valid inside function call argument lists.",
+          tokens,
+          referencedInputs: [],
+        }
+      }
+      if (
+        prevTok === "(" ||
+        prevTok === "," ||
+        binaryOps.has(prevTok) ||
+        nextTok === ")" ||
+        nextTok === "," ||
+        nextTok === "*" ||
+        nextTok === "/" ||
+        nextTok === "%"
+      ) {
+        return {
+          isValid: false,
+          error: "Invalid comma or missing argument in function call.",
+          tokens,
+          referencedInputs: [],
+        }
+      }
+      continue
     }
 
     // Dot checks (swizzle accessor)
@@ -138,7 +208,7 @@ export function validateMathExpression(
           referencedInputs: [],
         }
       }
-      if (i === 0 || (!/^[a-zA-Z_]/.test(tokens[i - 1]) && tokens[i - 1] !== ")")) {
+      if (i === 0 || (!isIdentTok(prevTok) && prevTok !== ")")) {
         return {
           isValid: false,
           error: "Invalid placement of dot '.'.",
@@ -157,9 +227,9 @@ export function validateMathExpression(
       continue
     }
 
-    // Consecutive binary operators like * *, / /, * +, etc. (except unary +/-)
+    // Binary / unary operator checks
     if (binaryOps.has(tok)) {
-      if (nextTok && (nextTok === "*" || nextTok === "/" || nextTok === "%")) {
+      if (nextTok && (nextTok === "*" || nextTok === "/" || nextTok === "%" || nextTok === ")" || nextTok === ",")) {
         return {
           isValid: false,
           error: `Unexpected consecutive operator '${tok} ${nextTok}'.`,
@@ -167,10 +237,11 @@ export function validateMathExpression(
           referencedInputs: [],
         }
       }
+      continue
     }
 
     // Number literal
-    if (/^[0-9]/.test(tok) || /^\.[0-9]/.test(tok)) {
+    if (isNumberTok(tok)) {
       if (isNaN(Number(tok))) {
         return {
           isValid: false,
@@ -179,17 +250,33 @@ export function validateMathExpression(
           referencedInputs: [],
         }
       }
+      if (nextTok && (nextTok === "(" || isNumberTok(nextTok) || isIdentTok(nextTok))) {
+        return {
+          isValid: false,
+          error: `Unexpected adjacent token '${nextTok}' after '${tok}'. Missing operator?`,
+          tokens,
+          referencedInputs: [],
+        }
+      }
       continue
     }
 
     // Identifiers and functions
-    if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tok)) {
+    if (isIdentTok(tok)) {
       // Check if this token is a swizzle following a dot (e.g. uv.x)
-      if (i > 0 && tokens[i - 1] === ".") {
+      if (i > 0 && prevTok === ".") {
         if (!/^[xyzwrgba]{1,4}$/.test(tok)) {
           return {
             isValid: false,
             error: `Invalid swizzle component '.${tok}'.`,
+            tokens,
+            referencedInputs: [],
+          }
+        }
+        if (nextTok && (nextTok === "(" || isNumberTok(nextTok) || isIdentTok(nextTok))) {
+          return {
+            isValid: false,
+            error: `Unexpected adjacent token '${nextTok}' after '.${tok}'. Missing operator?`,
             tokens,
             referencedInputs: [],
           }
@@ -217,6 +304,14 @@ export function validateMathExpression(
             referencedInputs: [],
           }
         }
+        if (nextTok && (nextTok === "(" || isNumberTok(nextTok) || isIdentTok(nextTok))) {
+          return {
+            isValid: false,
+            error: `Unexpected adjacent token '${nextTok}' after '${tok}'. Missing operator?`,
+            tokens,
+            referencedInputs: [],
+          }
+        }
         if (declaredInputs.includes(tok) && !referencedInputs.includes(tok)) {
           referencedInputs.push(tok)
         }
@@ -224,15 +319,8 @@ export function validateMathExpression(
     }
   }
 
-  // 4. Infer output type
-  let inferredType: "float" | "vec2" | "vec3" | "vec4" = "float"
-  if (trimmed.startsWith("vec4(") || trimmed.includes(".xyzw") || trimmed.includes(".rgba")) {
-    inferredType = "vec4"
-  } else if (trimmed.startsWith("vec3(") || trimmed.includes(".xyz") || trimmed.includes(".rgb") || trimmed.includes("cross(")) {
-    inferredType = "vec3"
-  } else if (trimmed.startsWith("vec2(") || trimmed.includes(".xy") || trimmed.includes(".rg") || trimmed === "uv") {
-    inferredType = "vec2"
-  }
+  // 4. Structured type inference over token stream
+  const inferredType = inferMathExpressionType(tokens)
 
   return {
     isValid: true,
@@ -243,13 +331,116 @@ export function validateMathExpression(
   }
 }
 
+type MathType = "float" | "vec2" | "vec3" | "vec4"
+
+const SCALAR_RETURN_FNS = new Set(["length", "distance", "dot", "float"])
+
+function promoteMathType(a: MathType, b: MathType): MathType {
+  if (a === "float") return b
+  if (b === "float") return a
+  const rank: Record<MathType, number> = { float: 1, vec2: 2, vec3: 3, vec4: 4 }
+  return rank[a] >= rank[b] ? a : b
+}
+
+function inferMathExpressionType(tokens: string[]): MathType {
+  let pos = 0
+
+  const parseExpr = (): MathType => {
+    let left = parseTerm()
+    while (tokens[pos] === "+" || tokens[pos] === "-") {
+      pos++
+      const right = parseTerm()
+      left = promoteMathType(left, right)
+    }
+    return left
+  }
+
+  const parseTerm = (): MathType => {
+    let left = parseUnary()
+    while (tokens[pos] === "*" || tokens[pos] === "/" || tokens[pos] === "%") {
+      pos++
+      const right = parseUnary()
+      left = promoteMathType(left, right)
+    }
+    return left
+  }
+
+  const parseUnary = (): MathType => {
+    if (tokens[pos] === "+" || tokens[pos] === "-") {
+      pos++
+      return parseUnary()
+    }
+    return parsePostfix()
+  }
+
+  const parsePostfix = (): MathType => {
+    let type = parsePrimary()
+    while (tokens[pos] === ".") {
+      pos++ // '.'
+      const swizzle = tokens[pos] || ""
+      pos++
+      if (swizzle.length === 1) type = "float"
+      else if (swizzle.length === 2) type = "vec2"
+      else if (swizzle.length === 3) type = "vec3"
+      else if (swizzle.length === 4) type = "vec4"
+    }
+    return type
+  }
+
+  const parsePrimary = (): MathType => {
+    const tok = tokens[pos]
+    if (!tok) return "float"
+    if (tok === "(") {
+      pos++
+      const inner = parseExpr()
+      if (tokens[pos] === ")") pos++
+      return inner
+    }
+    if (/^[0-9]/.test(tok) || /^\.[0-9]/.test(tok)) {
+      pos++
+      return "float"
+    }
+    if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tok)) {
+      pos++
+      if (tokens[pos] === "(") {
+        pos++ // '('
+        const argTypes: MathType[] = []
+        while (pos < tokens.length && tokens[pos] !== ")") {
+          argTypes.push(parseExpr())
+          if (tokens[pos] === ",") pos++
+          else break
+        }
+        if (tokens[pos] === ")") pos++
+        if (tok === "vec2") return "vec2"
+        if (tok === "vec3" || tok === "cross") return "vec3"
+        if (tok === "vec4") return "vec4"
+        if (SCALAR_RETURN_FNS.has(tok)) return "float"
+        return argTypes.reduce<MathType>((acc, t) => promoteMathType(acc, t), "float")
+      }
+      if (tok === "uv" || tok === "resolution" || tok === "u_resolution") {
+        return "vec2"
+      }
+      return "float"
+    }
+    pos++
+    return "float"
+  }
+
+  return parseExpr()
+}
+
 export function compileMathExpressionToGlsl(
   expression: string,
   varName = "expr_out",
   type: "float" | "vec2" | "vec3" | "vec4" = "float"
 ): string {
-  // Translate expression if needed
-  return `${type} ${varName} = ${expression};`
+  const translated = expression
+    .replace(/\bf32\s*\(/g, "float(")
+    .replace(/\batan2\s*\(/g, "atan(")
+    .replace(/\bdpdx\s*\(/g, "dFdx(")
+    .replace(/\bdpdy\s*\(/g, "dFdy(")
+    .replace(/\binverseSqrt\s*\(/g, "inversesqrt(")
+  return `${type} ${varName} = ${translated};`
 }
 
 function replaceAtanFunctions(str: string): string {
@@ -345,6 +536,13 @@ export function compileMathExpressionToWgsl(
 
   // Convert mod(a, b) to ((a) % (b)) supporting nested function calls
   translated = replaceModFunctions(translated)
+
+  // Map GLSL built-ins / casts to WGSL equivalents
+  translated = translated
+    .replace(/\bfloat\s*\(/g, "f32(")
+    .replace(/\bdFdx\s*\(/g, "dpdx(")
+    .replace(/\bdFdy\s*\(/g, "dpdy(")
+    .replace(/\binversesqrt\s*\(/g, "inverseSqrt(")
 
   const wgslType =
     type === "float"

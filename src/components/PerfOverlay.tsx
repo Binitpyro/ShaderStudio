@@ -101,6 +101,7 @@ export function PerfOverlay({ className }: { className?: string }) {
     return (
       <button
         type="button"
+        data-testid="perf-overlay"
         onClick={() => setVisible(true)}
         className={cn("absolute top-2 right-2 z-30 flex h-7 items-center gap-1.5 rounded-md bg-panel/90 px-2 text-xs text-fg-muted shadow-sm ring-1 ring-line backdrop-blur hover:text-fg", className)}
       >
@@ -116,6 +117,7 @@ export function PerfOverlay({ className }: { className?: string }) {
 
   return (
     <div
+      data-testid="perf-overlay"
       className={cn(
         "absolute top-2 right-2 z-30 rounded-lg bg-panel/90 p-2 text-xs shadow-md ring-1 ring-line backdrop-blur-md select-none",
         expanded ? "w-60" : "w-52",

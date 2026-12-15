@@ -8,6 +8,7 @@ import { useProjectStore } from "@/stores/projectStore"
 import { useFileSystemStore } from "@/stores/fileSystemStore"
 import { setupE2ETestEnvironment, teardownE2ETestEnvironment } from "../e2e/mocks"
 import { Toolbar } from "@/components/Toolbar"
+import { useWorkspaceShortcuts } from "@/components/layout/WorkspaceLayout"
 import { WebGPUAdapter, webgpuAdapter } from "@/adapters/webgpu"
 import { WebGL2Adapter, webgl2Adapter } from "@/adapters/webgl2"
 import { ThreeJSAdapter, threejsAdapter } from "@/adapters/threejs"
@@ -145,15 +146,15 @@ describe("Milestone 2 Adversarial Challenger Suite: Transport Toolbar & Navigati
       expect(coordinator.getIsRunning()).toBe(false)
     })
 
-    it("Spacebar keyboard shortcut toggles play/pause when unfocused, but strictly ignores inputs/Monaco", () => {
-      // Render the REAL Toolbar, capturing the effects it registers (server render never runs them).
+    it("Spacebar keyboard shortcut in WorkspaceLayout toggles play/pause when unfocused, and strictly ignores inputs/interactive controls/Monaco/graph", () => {
+      // Render the REAL useWorkspaceShortcuts hook, capturing the effects it registers (server render never runs them).
       const internals = (React as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
       const effects: Array<() => void | (() => void)> = []
       function Interceptor() {
         const original = internals.H
         internals.H = { ...original, useEffect: (fn: () => void | (() => void)) => void effects.push(fn) }
         try {
-          Toolbar({})
+          useWorkspaceShortcuts()
         } finally {
           internals.H = original
         }
@@ -165,12 +166,18 @@ describe("Milestone 2 Adversarial Challenger Suite: Transport Toolbar & Navigati
       // Real Event objects dispatched through a real EventTarget standing in for `window`.
       class FakeWindow extends EventTarget {
         tagName = "div"
+        role: string | null = null
         isContentEditable = false
         insideMonaco = false
         insideNodeGraph = false
+        insideInteractive = false
+        getAttribute(name: string) {
+          return name === "role" ? this.role : null
+        }
         closest(selector: string) {
           if (this.insideMonaco && selector.includes(".monaco-editor")) return {}
-          if (this.insideNodeGraph && selector.includes(".react-flow")) return {}
+          if (this.insideNodeGraph && (selector.includes(".react-flow") || selector.includes("[data-node-graph]"))) return {}
+          if (this.insideInteractive && selector.includes("button")) return {}
           return null
         }
       }
@@ -183,8 +190,8 @@ describe("Milestone 2 Adversarial Challenger Suite: Transport Toolbar & Navigati
           if (typeof cleanup === "function") cleanups.push(cleanup)
         }
 
-        const press = () => {
-          const ev = Object.assign(new Event("keydown", { cancelable: true }), { code: "Space" })
+        const press = (extra: Record<string, unknown> = {}) => {
+          const ev = Object.assign(new Event("keydown", { cancelable: true }), { code: "Space", ...extra })
           win.dispatchEvent(ev)
           return ev
         }
@@ -195,10 +202,16 @@ describe("Milestone 2 Adversarial Challenger Suite: Transport Toolbar & Navigati
         expect(press().defaultPrevented).toBe(true)
         expect(isPlaying()).toBe(false)
 
-        // B/C/D/E: input, textarea, contenteditable, inside Monaco -> ignored
+        // Repeat events are ignored
+        expect(press({ repeat: true }).defaultPrevented).toBe(false)
+        expect(isPlaying()).toBe(false)
+
+        // B/C/D/E: input, textarea, select, contenteditable, inside Monaco -> ignored
         win.tagName = "input"
         expect(press().defaultPrevented).toBe(false)
         win.tagName = "textarea"
+        press()
+        win.tagName = "select"
         press()
         win.tagName = "div"
         win.isContentEditable = true
@@ -209,16 +222,28 @@ describe("Milestone 2 Adversarial Challenger Suite: Transport Toolbar & Navigati
         win.insideMonaco = false
         expect(isPlaying()).toBe(false)
 
-        // fleet(w2) item 12: focus inside the node-graph canvas (.react-flow) owns Space (palette), so
-        // the Toolbar must neither toggle playback nor swallow the event
+        // Interactive controls (button, switch, slider, tab, radio) -> ignored so Space activates them cleanly
+        win.tagName = "button"
+        expect(press().defaultPrevented).toBe(false)
+        win.tagName = "div"
+        for (const role of ["switch", "slider", "tab", "radio"]) {
+          win.role = role
+          expect(press().defaultPrevented).toBe(false)
+        }
+        win.role = null
+        win.insideInteractive = true
+        expect(press().defaultPrevented).toBe(false)
+        win.insideInteractive = false
+        expect(isPlaying()).toBe(false)
+
+        // Node-graph canvas owns Space (palette)
         win.insideNodeGraph = true
         expect(press().defaultPrevented).toBe(false)
         win.insideNodeGraph = false
         expect(isPlaying()).toBe(false)
 
-        // F: regular button -> toggles back
-        win.tagName = "button"
-        press()
+        // F: non-interactive stage div toggles back
+        expect(press().defaultPrevented).toBe(true)
         expect(isPlaying()).toBe(true)
 
         // After cleanup the listener is removed and Space no longer toggles
@@ -1840,5 +1865,23 @@ describe("transport + resolution (w1-b-ui handoff)", () => {
     env.clock.step(1000)
     expect(renderSpy).not.toHaveBeenCalled()
   })
+
+    it("Dynamic Resolution Scaling (DRS) dynamically adapts effective DPR", () => {
+      useTransportStore.getState().setResolutionScale("auto")
+      expect(useTransportStore.getState().resolutionScale).toBe("auto")
+
+      useTransportStore.getState().setAutoDpr(1.0)
+      expect(useTransportStore.getState().getEffectiveDpr(2.0)).toBe(1.0)
+
+      useTransportStore.getState().setAutoDpr(0.75)
+      expect(useTransportStore.getState().getEffectiveDpr(2.0)).toBe(0.75)
+
+      useTransportStore.getState().setAutoDpr(0.5)
+      expect(useTransportStore.getState().getEffectiveDpr(2.0)).toBe(0.5)
+
+      // Capped at host DPR
+      useTransportStore.getState().setAutoDpr(1.5)
+      expect(useTransportStore.getState().getEffectiveDpr(1.0)).toBe(1.0)
+    })
   })
 })

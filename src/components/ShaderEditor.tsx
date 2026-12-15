@@ -13,6 +13,7 @@ import { useTheme } from "@/components/theme-provider"
 import { getLoadedWebgpuAdapter } from "@/adapters/activeAdapter"
 import { getComputePresetCode } from "@/core/computePresets"
 import { parseDiagnosticErrors } from "@/utils/diagnosticParser"
+import { registerMonacoEditorBridge } from "@/core/ai/tools/monacoEditBridge"
 import defaultComputeWgsl from "@/shaders/compute/default.compute.wgsl?raw"
 import defaultVertSource from "@/shaders/default.vert?raw"
 import defaultFragSource from "@/shaders/starter.frag?raw"
@@ -76,6 +77,7 @@ export function ShaderEditor() {
   const triggerRecompile = useProjectStore((state) => state.triggerRecompile)
   const activeBackend = useProjectStore((state) => state.activeBackend)
   const lastCompileError = useProjectStore((state) => state.lastCompileError)
+  const compileSeq = useProjectStore((state) => state.compileSeq)
 
   const syncMode = useFileSystemStore((state) => state.syncMode)
   const setSyncMode = useFileSystemStore((state) => state.setSyncMode)
@@ -87,6 +89,7 @@ export function ShaderEditor() {
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null)
   const monacoRef = useRef<Parameters<OnMount>[1] | null>(null)
   const lastErrorTabRef = useRef<EditorTab | null>(null)
+  const isApplyingAiEditRef = useRef(false)
 
   // What this editor last wrote to the store per tab. A store value that differs from it was written by
   // someone else (project / template / file load, bridge sync) -> any pending debounced edit is stale.
@@ -139,15 +142,24 @@ export function ShaderEditor() {
     lastWrite.current = {}
   }, [currentProjectName, activeShaderPath, debouncedRenderUpdate, debouncedVertexUpdate, debouncedComputeUpdate])
 
-  // External source writes (template load, bridge, file importer): cancel the matching pending write.
+  // External source writes (template load, bridge, file importer, project reset): cancel the matching pending write.
   useEffect(() => {
-    if (shaderSource !== lastWrite.current.render) debouncedRenderUpdate.cancel()
+    if (shaderSource !== lastWrite.current.render) {
+      debouncedRenderUpdate.cancel()
+      lastWrite.current.render = shaderSource
+    }
   }, [shaderSource, debouncedRenderUpdate])
   useEffect(() => {
-    if (vertexShaderSource !== lastWrite.current.vertex) debouncedVertexUpdate.cancel()
+    if (vertexShaderSource !== lastWrite.current.vertex) {
+      debouncedVertexUpdate.cancel()
+      lastWrite.current.vertex = vertexShaderSource
+    }
   }, [vertexShaderSource, debouncedVertexUpdate])
   useEffect(() => {
-    if (computeShaderSource !== lastWrite.current.compute) debouncedComputeUpdate.cancel()
+    if (computeShaderSource !== lastWrite.current.compute) {
+      debouncedComputeUpdate.cancel()
+      lastWrite.current.compute = computeShaderSource
+    }
   }, [computeShaderSource, debouncedComputeUpdate])
 
   // Closing the editor must not lose the last keystrokes.
@@ -167,7 +179,7 @@ export function ShaderEditor() {
   const isVertexTab = activeEditorTab === "vertex"
 
   // Determine language based on backend / tab
-  const language = isComputeTab || activeBackend === "webgpu" ? "rust" : "glsl"
+  const language = isComputeTab || activeBackend === "webgpu" ? "wgsl" : "glsl"
 
   // Active source resolution per tab without cross-contamination
   let activeValue = ""
@@ -175,13 +187,13 @@ export function ShaderEditor() {
     if (isComputeTab) {
       activeValue = computeShaderSource || defaultComputeWgsl
     } else {
-      activeValue = shaderSource || defaultWebGPUSource
+      activeValue = typeof shaderSource === "string" ? shaderSource : defaultWebGPUSource
     }
   } else {
     if (isVertexTab) {
       activeValue = vertexShaderSource || defaultVertSource
     } else {
-      activeValue = shaderSource || defaultFragSource
+      activeValue = typeof shaderSource === "string" ? shaderSource : defaultFragSource
     }
   }
 
@@ -245,10 +257,70 @@ export function ShaderEditor() {
     [activeBackend]
   )
 
+  const applyAiMonacoEdit = useCallback(
+    (stage: "render" | "vertex" | "compute", nextSource: string): boolean => {
+      const editor = editorRef.current
+      if (!editor) return false
+
+      const state = useProjectStore.getState()
+      const currentStage: "render" | "vertex" | "compute" =
+        state.activeBackend === "webgpu"
+          ? state.activeEditorTab === "compute"
+            ? "compute"
+            : "render"
+          : state.activeEditorTab === "vertex"
+            ? "vertex"
+            : "render"
+
+      if (currentStage !== stage) return false
+
+      const model = editor.getModel?.()
+      if (!model || typeof editor.executeEdits !== "function") return false
+
+      if (stage === "render") {
+        debouncedRenderUpdate.cancel()
+        lastWrite.current.render = nextSource
+      } else if (stage === "vertex") {
+        debouncedVertexUpdate.cancel()
+        lastWrite.current.vertex = nextSource
+      } else {
+        debouncedComputeUpdate.cancel()
+        lastWrite.current.compute = nextSource
+      }
+
+      const currentValue = typeof editor.getValue === "function" ? editor.getValue() : model.getValue?.()
+      if (currentValue === nextSource) return true
+
+      const lineCount = Math.max(1, model.getLineCount?.() ?? 1)
+      const endColumn = Math.max(1, model.getLineMaxColumn?.(lineCount) ?? 1)
+      const range =
+        typeof model.getFullModelRange === "function"
+          ? model.getFullModelRange()
+          : {
+              startLineNumber: 1,
+              startColumn: 1,
+              endLineNumber: lineCount,
+              endColumn,
+            }
+
+      isApplyingAiEditRef.current = true
+      try {
+        editor.pushUndoStop?.()
+        const applied = editor.executeEdits("ai-copilot", [{ range, text: nextSource }])
+        editor.pushUndoStop?.()
+        return applied !== false
+      } finally {
+        isApplyingAiEditRef.current = false
+      }
+    },
+    [debouncedRenderUpdate, debouncedVertexUpdate, debouncedComputeUpdate]
+  )
+
   const handleEditorMount = useCallback<OnMount>(
     (editor, monaco) => {
       editorRef.current = editor
       monacoRef.current = monaco
+      registerMonacoEditorBridge({ applyShaderEdit: applyAiMonacoEdit })
 
       // Register Ctrl+Enter / Cmd+Enter instant recompile shortcut (F-EDIT-05)
       editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
@@ -270,17 +342,20 @@ export function ShaderEditor() {
         editor.focus()
       }
     },
-    [applyMarkers]
+    [applyMarkers, applyAiMonacoEdit]
   )
+
+  useEffect(() => () => registerMonacoEditorBridge(null), [])
 
   // Track error tab association: strictly records the tab where the compile error occurred
   useEffect(() => {
     if (lastCompileError) {
-      lastErrorTabRef.current = getErrorTargetTab(lastCompileError, activeEditorTab, activeBackend)
+      const currentTab = useProjectStore.getState().activeEditorTab
+      lastErrorTabRef.current = getErrorTargetTab(lastCompileError, currentTab, activeBackend)
     } else {
       lastErrorTabRef.current = null
     }
-  }, [lastCompileError, activeEditorTab, activeBackend])
+  }, [lastCompileError, compileSeq, activeBackend])
 
   // React to error and tab changes, isolating markers
   useEffect(() => {
@@ -315,7 +390,7 @@ export function ShaderEditor() {
 
   const handleChange = useCallback(
     (value: string | undefined) => {
-      if (value !== undefined && !isReadOnly) {
+      if (value !== undefined && !isReadOnly && !isApplyingAiEditRef.current) {
         if (activeBackend === "webgpu") {
           if (isComputeTab) {
             debouncedComputeUpdate(value)
@@ -344,6 +419,7 @@ export function ShaderEditor() {
 
   // Format Code document action (F-EDIT-03)
   const handleFormatCode = useCallback(() => {
+    if (isReadOnly) return
     const editor = editorRef.current
     if (editor) {
       const action = editor.getAction("editor.action.formatDocument")
@@ -375,6 +451,7 @@ export function ShaderEditor() {
       }
     }
   }, [
+    isReadOnly,
     activeValue,
     activeBackend,
     isComputeTab,
@@ -431,7 +508,7 @@ export function ShaderEditor() {
           <IconButton label="Recompile (Ctrl+Enter)" data-testid="recompile-btn" onClick={() => triggerRecompile()}>
             <Play className="fill-current text-brand-text" />
           </IconButton>
-          <IconButton label="Format code" data-testid="format-code-btn" onClick={handleFormatCode}>
+          <IconButton label="Format code" data-testid="format-code-btn" disabled={isReadOnly} onClick={handleFormatCode}>
             <AlignLeft />
           </IconButton>
           <IconButton

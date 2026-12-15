@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils"
 import { Switch } from "@/components/ui/switch"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Select } from "@/components/ui/select"
 import { Field } from "@/components/ui/panel"
 import { NumericField } from "@/components/ui/numeric-field"
 import { Upload } from "lucide-react"
@@ -21,13 +22,38 @@ export const ENVIRONMENT_PRESET_TILES: Array<{ id: EnvironmentPreset; label: str
   { id: "custom", label: "Custom", desc: "Upload or enter an equirectangular panorama" },
 ]
 
-const QUICK_SKYMAPS = [
+export const QUICK_SKYMAPS = [
   { name: "Daylight", src: `${import.meta.env.BASE_URL}environments/daylight.jpg` },
   { name: "Sunset", src: `${import.meta.env.BASE_URL}environments/sunset.jpg` },
   { name: "Night", src: `${import.meta.env.BASE_URL}environments/night.jpg` },
   { name: "Studio", src: `${import.meta.env.BASE_URL}environments/studio.jpg` },
   { name: "Cyberpunk", src: `${import.meta.env.BASE_URL}environments/cyberpunk.jpg` },
 ]
+
+export const CLOUDY_SKYMAPS = Array.from({ length: 25 }, (_, i) => {
+  const num = String(i + 1).padStart(2, "0")
+  return {
+    id: `cloudy_${num}`,
+    name: `Cloudy Sky ${i + 1}`,
+    src: `${import.meta.env.BASE_URL}environments/cloudy/cloudy_${num}.jpg`,
+  }
+})
+
+const SAFE_LOCAL_ENV_SRC = /^\/environments\/(?!.*\.\.)[^\\?#\s]+$/
+const SAFE_DATA_IMAGE_SRC = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=.,+-]+)*,[^\s]*$/i
+
+export function isSafeCustomTextureSrc(src: string): boolean {
+  if (!src || /\s/.test(src)) return false
+  if (SAFE_LOCAL_ENV_SRC.test(src) || SAFE_DATA_IMAGE_SRC.test(src)) return true
+  try {
+    const parsed = new URL(src)
+    if (parsed.protocol === "https:") return Boolean(parsed.hostname)
+    if (parsed.protocol === "blob:") return src.length > 5
+    return false
+  } catch {
+    return false
+  }
+}
 
 const FALLBACK_ENV = { preset: "studio_warm" as EnvironmentPreset, exposure: 1.0, rotation: 0, backgroundBlur: 0.0, showSkybox: false, customTextureSrc: undefined as string | undefined }
 
@@ -45,21 +71,42 @@ export function EnvironmentSection() {
   const setEnvironmentSettings = useProjectStore((s) => s.setEnvironmentSettings)
 
   const [customUrl, setCustomUrl] = useState("")
+  const [customError, setCustomError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const currentCloudyIndex = CLOUDY_SKYMAPS.findIndex((c) => c.src === env.customTextureSrc)
+  const currentCloudy = currentCloudyIndex !== -1 ? CLOUDY_SKYMAPS[currentCloudyIndex] : null
+
+  const selectCloudy = (index: number) => {
+    const target = (index + CLOUDY_SKYMAPS.length) % CLOUDY_SKYMAPS.length
+    setCustomError(null)
+    setEnvironmentSettings({ preset: "custom", customTextureSrc: CLOUDY_SKYMAPS[target].src })
+  }
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
+    e.target.value = ""
     if (!file) return
+    setCustomError(null)
     const reader = new FileReader()
     reader.onload = (evt) => {
       if (typeof evt.target?.result === "string") setEnvironmentSettings({ preset: "custom", customTextureSrc: evt.target.result })
+    }
+    reader.onerror = () => {
+      setCustomError("Could not read the selected image file.")
     }
     reader.readAsDataURL(file)
   }
 
   const applyUrl = () => {
     const trimmed = customUrl.trim()
-    if (trimmed) setEnvironmentSettings({ preset: "custom", customTextureSrc: trimmed })
+    if (!trimmed) return
+    if (!isSafeCustomTextureSrc(trimmed)) {
+      setCustomError("Use an https://, data:image/, blob:, or /environments/ image URL.")
+      return
+    }
+    setCustomError(null)
+    setEnvironmentSettings({ preset: "custom", customTextureSrc: trimmed })
   }
 
   return (
@@ -89,7 +136,7 @@ export function EnvironmentSection() {
       </div>
 
       {env.preset === "custom" ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-line bg-raised/50 p-2.5">
+        <div className="flex flex-col gap-2.5 rounded-lg border border-line bg-raised/50 p-2.5">
           <div className="flex items-center justify-between">
             <span className="text-xs text-fg-muted">Panoramic skymap</span>
             {env.customTextureSrc ? <span className="text-xs text-success">Loaded</span> : null}
@@ -112,7 +159,70 @@ export function EnvironmentSection() {
             />
             <Button variant="secondary" size="sm" onClick={applyUrl}>Load</Button>
           </div>
-          <div className="flex flex-wrap gap-1">
+          {customError ? <p role="alert" className="text-2xs text-danger">{customError}</p> : null}
+
+          <div className="flex flex-col gap-1.5 pt-1">
+            <div className="flex items-center justify-between">
+              <span className="text-2xs text-fg-subtle">Cloudy Skymaps (25 Skies)</span>
+              {currentCloudyIndex !== -1 && (
+                <span className="text-2xs font-mono text-fg-muted">
+                  {currentCloudyIndex + 1} / {CLOUDY_SKYMAPS.length}
+                </span>
+              )}
+            </div>
+            <Select
+              aria-label="Cloudy sky selection"
+              value={currentCloudy?.src ?? ""}
+              onChange={(e) => {
+                if (e.target.value) {
+                  setEnvironmentSettings({ preset: "custom", customTextureSrc: e.target.value })
+                }
+              }}
+            >
+              <option value="" disabled>Select a cloudy sky...</option>
+              {CLOUDY_SKYMAPS.map((c) => (
+                <option key={c.id} value={c.src}>
+                  {c.name}
+                </option>
+              ))}
+            </Select>
+
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="flex-1 text-xs"
+                onClick={() => selectCloudy(currentCloudyIndex === -1 ? 0 : currentCloudyIndex - 1)}
+              >
+                Previous
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="flex-1 text-xs"
+                onClick={() => selectCloudy(currentCloudyIndex === -1 ? 0 : currentCloudyIndex + 1)}
+              >
+                Next
+              </Button>
+            </div>
+
+            {currentCloudy && (
+              <div className="relative mt-0.5 h-14 w-full overflow-hidden rounded border border-line bg-surface">
+                <img
+                  src={currentCloudy.src}
+                  alt={currentCloudy.name}
+                  className="h-full w-full object-cover"
+                />
+                <span className="absolute bottom-1 left-1.5 rounded bg-black/60 px-1 py-0.5 text-3xs font-mono text-white backdrop-blur-xs">
+                  {currentCloudy.name}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1 pt-1">
             <span className="w-full text-2xs text-fg-subtle">Quick skymaps</span>
             {QUICK_SKYMAPS.map((q) => (
               <Button key={q.name} variant="ghost" size="sm" onClick={() => setEnvironmentSettings({ preset: "custom", customTextureSrc: q.src })}>

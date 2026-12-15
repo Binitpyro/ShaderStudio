@@ -34,8 +34,8 @@ fn vertex_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 
 @fragment
 fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
-  let centerColor = textureSample(u_texture, u_sampler, texCoord);
-  let depth = textureSample(u_depthTexture, u_sampler, texCoord).r;
+  let centerColor = textureSampleLevel(u_texture, u_sampler, texCoord, 0.0);
+  let depth = textureSampleLevel(u_depthTexture, u_sampler, texCoord, 0.0).r;
 
   let near: f32 = 0.1;
   let far: f32 = 100.0;
@@ -49,7 +49,8 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
   var accum = vec4<f32>(0.0);
   var totalWeight: f32 = 0.0;
   let SAMPLES: i32 = 24;
-  let texelSize = vec2<f32>(0.001, 0.001);
+  let texDims = vec2<f32>(textureDimensions(u_texture));
+  let texelSize = 1.0 / max(texDims, vec2<f32>(1.0));
 
   for (var i = 0; i < SAMPLES; i = i + 1) {
     let theta = f32(i) * 2.3999632;
@@ -58,12 +59,12 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
     if (params.bokehShape > 0.5) {
       let n: f32 = select(6.0, 8.0, params.bokehShape > 1.5);
       let piN: f32 = 3.14159265 / n;
-      let modAngle = ((theta % (2.0 * piN)) + 2.0 * piN) % (2.0 * piN) - piN;
+      let modAngle = theta - floor(theta / (2.0 * piN)) * (2.0 * piN) - piN;
       r = r * (cos(piN) / cos(modAngle));
     }
 
     let offset = vec2<f32>(cos(theta), sin(theta)) * r * texelSize;
-    let sampleCol = textureSample(u_texture, u_sampler, texCoord + offset);
+    let sampleCol = textureSampleLevel(u_texture, u_sampler, texCoord + offset, 0.0);
     let lum = dot(sampleCol.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let weight = 1.0 + pow(max(0.0, lum - 0.7), 2.0) * 4.0;
 

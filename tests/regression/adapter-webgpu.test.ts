@@ -1,12 +1,22 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
+import { readFileSync } from "fs"
+import { resolve } from "path"
 import { setupE2ETestEnvironment, teardownE2ETestEnvironment } from "../e2e/mocks"
 import { WebGPUAdapter } from "@/adapters/webgpu"
+import { DEFAULT_RENDER_SETTINGS } from "@/stores/renderSettingsStore"
+import { getSystemPrompt } from "@/core/ai/prompts"
+import * as wasm from "@/wasm/pkg/shaderstudio_wasm"
 import { parseWgslUniforms } from "@/parsers/wgslUniforms"
 import { computeUniformBufferLayout } from "@/core/uniformLayout"
 import { parseDiagnosticErrors } from "@/utils/diagnosticParser"
 import { useProjectStore } from "@/stores/projectStore"
 import { performanceTelemetry } from "@/core/performanceTelemetry"
 import defaultShader from "../../src/shaders/default.wgsl?raw"
+import ssrWgsl from "../../src/shaders/postprocess/ssr.wgsl?raw"
+import fxaaWgsl from "../../src/shaders/postprocess/fxaa.wgsl?raw"
+import dofWgsl from "../../src/shaders/postprocess/dof.wgsl?raw"
+import ssaoWgsl from "../../src/shaders/postprocess/ssao.wgsl?raw"
+import taaWgsl from "../../src/shaders/postprocess/taa.wgsl?raw"
 
 // WebGPU shader compilation resolves via device error scope + getCompilationInfo (async): flush before asserting.
 const flushGpu = () => new Promise<void>((r) => setTimeout(r, 0))
@@ -310,5 +320,136 @@ describe("(f) wgslUniforms: integer vectors and arrays", () => {
     expect(names).toEqual([
       "ids[0]:vec2i", "ids[1]:vec2i", "ids[2]:vec2i", "w[0]:f32", "w[1]:f32", "extra[0]:vec4f", "extra[1]:vec4f",
     ])
+  })
+})
+
+describe("(g) Phase 0B WebGPU postprocess shaders, TAA ping-pong, preview, and lifecycle", () => {
+  it("validates postprocess WGSL shaders and LOCAL_WGSL_PROMPT boilerplate with Naga without textureSample uniformity errors", () => {
+    wasm.initSync({ module: readFileSync(resolve(process.cwd(), "src/wasm/pkg/shaderstudio_wasm_bg.wasm")) })
+    const transpile = (wasm as unknown as { transpile_wgsl_wasm: (s: string, t: string) => { code?: string; error?: string } }).transpile_wgsl_wasm
+    for (const [name, code] of [
+      ["ssr.wgsl", ssrWgsl],
+      ["fxaa.wgsl", fxaaWgsl],
+      ["dof.wgsl", dofWgsl],
+      ["ssao.wgsl", ssaoWgsl],
+      ["taa.wgsl", taaWgsl],
+    ] as const) {
+      expect(code, `${name} should use textureSampleLevel`).not.toMatch(/\btextureSample\s*\(/)
+      const out = transpile(code, "glsl")
+      expect(out.error, `${name} Naga error: ${out.error}`).toBeFalsy()
+      expect(out.code?.length ?? 0, `${name} transpiled output`).toBeGreaterThan(20)
+    }
+
+    const prompt = getSystemPrompt({ backend: "webgpu", provider: "ollama" })
+    const wgslMatch = /```wgsl\r?\n([\s\S]*?)```/.exec(prompt)
+    expect(wgslMatch).not.toBeNull()
+    const promptOut = transpile(wgslMatch![1], "glsl")
+    expect(promptOut.error, `LOCAL_WGSL_PROMPT Naga error: ${promptOut.error}`).toBeFalsy()
+  })
+
+  it("packs 32B fxaa/taa and 16B dof uniforms, binds ping-pong u_historyTexture for user TAA, and resets state on dispose/cleanupDeadResources", async () => {
+    const env = setupE2ETestEnvironment()
+    const adapter = new WebGPUAdapter()
+    adapter.setExternalLoopDriven(true)
+    await adapter.mount(env.createCanvas() as any)
+    const a: any = adapter
+    const device = env.webgpu.getDevice()!
+
+    try {
+      adapter.resize(400, 200, 1)
+      adapter.setRenderQueue([
+        { type: "mesh", id: "m", geometry: "cube" },
+        { type: "postprocess", id: "dof1", pass: "dof", uniforms: { focalDistance: 6, aperture: 0.1, maxBlur: 12, bokehShape: "hexagon" } },
+        { type: "postprocess", id: "fx1", pass: "fxaa", uniforms: { u_fxaaQualitySubpix: 0.5, u_fxaaQualityEdgeThreshold: 0.2, u_fxaaQualityEdgeThresholdMin: 0.05 } },
+        { type: "postprocess", id: "taa1", pass: "taa", uniforms: { u_feedbackMin: 0.85, u_feedbackMax: 0.95, u_motionScale: 1.5 } },
+      ] as any)
+
+      const dofPass = a.postProcessPasses.find((p: any) => p.id === "dof1")
+      const fxPass = a.postProcessPasses.find((p: any) => p.id === "fx1")
+      const taaPass = a.postProcessPasses.find((p: any) => p.id === "taa1")
+      expect(dofPass.uniformBuffer.size).toBe(16)
+      expect(fxPass.uniformBuffer.size).toBe(32)
+      expect(taaPass.uniformBuffer.size).toBe(32)
+      expect(taaPass.pipeline.descriptor.fragment.targets).toHaveLength(2)
+
+      const dofData = new Float32Array(dofPass.uniformBuffer.data.buffer)
+      expect(Array.from(dofData)).toEqual([6, 0.10000000149011612, 12, 1])
+
+      const fxData = new Float32Array(fxPass.uniformBuffer.data.buffer)
+      expect(fxData[0]).toBeCloseTo(1 / 400)
+      expect(fxData[1]).toBeCloseTo(1 / 200)
+      expect(fxData[2]).toBeCloseTo(0.5)
+      expect(fxData[3]).toBeCloseTo(0.2)
+      expect(fxData[4]).toBeCloseTo(0.05)
+
+      const taaBefore = new Float32Array(taaPass.uniformBuffer.data.buffer)
+      expect(taaBefore[5]).toBe(0)
+
+      expect(a.userTaaHistory[0]).toBeTruthy()
+      expect(a.userTaaHistory[1]).toBeTruthy()
+
+      adapter.renderFrame(16, 16)
+      expect(a.userTaaHistoryValid).toBe(true)
+      expect(a.userTaaHistoryIndex).toBe(1)
+      const taaAfter = new Float32Array(taaPass.uniformBuffer.data.buffer)
+      expect(taaAfter[5]).toBe(1)
+      expect(taaAfter[2]).toBeCloseTo(0.85)
+      expect(taaAfter[3]).toBeCloseTo(0.95)
+      expect(taaAfter[4]).toBeCloseTo(1.5)
+
+      const bg0 = [...taaPass.taaParityCache[0].values()][0]
+      expect(bg0.entries.find((e: any) => e.binding === 3)?.resource).toBe(a.userTaaHistoryViews[0])
+
+      adapter.renderFrame(32, 16)
+      expect(a.userTaaHistoryIndex).toBe(0)
+      const bg1 = [...taaPass.taaParityCache[1].values()][0]
+      expect(bg1.entries.find((e: any) => e.binding === 3)?.resource).toBe(a.userTaaHistoryViews[1])
+
+      const sdfWgsl = [
+        "struct VertexInput { @location(0) position: vec3f, @builtin(vertex_index) vertexIndex: u32 };",
+        "struct VertexOutput { @builtin(position) pos: vec4f, @location(0) uv: vec2f };",
+        "@vertex fn vertex_main(input: VertexInput) -> VertexOutput {",
+        "  var out: VertexOutput;",
+        "  let p = vec2f(f32(input.vertexIndex & 1u) * 4.0 - 1.0, f32((input.vertexIndex >> 1u) & 1u) * 4.0 - 1.0);",
+        "  out.pos = vec4f(p + input.position.xy * 0.0, 0.0, 1.0);",
+        "  out.uv = out.pos.xy * 0.5 + 0.5;",
+        "  return out;",
+        "}",
+        "@fragment fn fragment_main(in: VertexOutput) -> @location(0) vec4f { return vec4f(in.uv, 0.0, 1.0); }",
+      ].join("\n")
+      const previewImg = await adapter.renderToTarget({ nodeId: "sdf-prev", source: { wgsl: sdfWgsl }, width: 8, height: 8 })
+      expect(previewImg).not.toBeNull()
+      const cached = [...a.previewCache.values()].find((v: any) => v?.mode === "tri")
+      expect(cached).toBeTruthy()
+      expect(cached.needsVertexBuffer).toBe(true)
+      expect(cached.pipeline.descriptor.vertex.buffers).toHaveLength(1)
+      const previewCmd = device.queue.submittedCommands.find((c: any) =>
+        c.renderPasses.some((rp: any) => rp.descriptor.label === "NodePreviewPass"),
+      )
+      const previewPass = previewCmd.renderPasses.find((rp: any) => rp.descriptor.label === "NodePreviewPass")
+      expect(previewPass.drawCalls[0].vertexBuffers.get(0)).toBeTruthy()
+
+      const clearSpy = vi.spyOn(globalThis, "clearTimeout")
+      a.recoveryTimer = setTimeout(() => {}, 10000)
+      a.cleanupDeadResources()
+      expect(a.recoveryTimer).toBeNull()
+      expect(clearSpy).toHaveBeenCalled()
+      clearSpy.mockRestore()
+
+      adapter.updateUniform("u_custom", { type: "float", value: 2 })
+      expect(a.cachedUniformValues.size).toBeGreaterThan(0)
+      adapter.resetUniformCache()
+      expect(a.cachedUniformValues.size).toBe(0)
+
+      adapter.updateUniform("u_custom2", { type: "float", value: 3 })
+      a.lastCustomTextureSrc = "blob:env"
+      adapter.dispose()
+      expect(a.cachedUniformValues.size).toBe(0)
+      expect(a.appliedSettings).toEqual(DEFAULT_RENDER_SETTINGS)
+      expect(a.lastCustomTextureSrc).toBeUndefined()
+    } finally {
+      adapter.dispose()
+      teardownE2ETestEnvironment()
+    }
   })
 })

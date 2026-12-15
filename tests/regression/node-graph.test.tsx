@@ -7,7 +7,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { ReactFlowProvider, type Node, type Edge } from "@xyflow/react"
-import { SubGraphLibrary, subGraphLibrary, type SubGraphDefinition, type SubGraphNodeData, collapseNodesToSubGraph, BUILTIN_FRESNEL_RIM, BUILTIN_NOISE_GEN, BUILTIN_UV_DISTORTION } from "@/core/subGraphLibrary"
+import { SubGraphLibrary, subGraphLibrary, type SubGraphDefinition, collapseNodesToSubGraph, BUILTIN_FRESNEL_RIM, BUILTIN_NOISE_GEN, BUILTIN_UV_DISTORTION } from "@/core/subGraphLibrary"
 import { flattenGraph, compileGraph, MAX_SUBGRAPH_DEPTH, type GraphNodeData, type CustomNodeData, type SubGraphNodeData, type UniformNodeData, buildSdfTree } from "@/core/graphCompiler"
 import { validateMathExpression, compileMathExpressionToGlsl, compileMathExpressionToWgsl } from "@/core/mathExpressionValidator"
 import { validateCustomNodeManifest, type CustomNodeManifest, CustomNodeRegistry, customNodeRegistry } from "@/core/customNodeSdk"
@@ -2145,5 +2145,107 @@ describe("graph editing: delete and disconnect", () => {
     const { edgeTypes } = await import("@/components/NodeGraph")
     const { DeletableEdge } = await import("@/components/nodes/DeletableEdge")
     expect(edgeTypes.default).toBe(DeletableEdge)
+  })
+})
+
+describe("NodeGraph shader_* uniform-only fast path & uniform preservation", () => {
+  beforeEach(() => {
+    useProjectStore.getState().resetProject()
+    resetGraphSync()
+  })
+
+  const makeShaderGraph = (): { nodes: Node<GraphNodeData>[]; edges: Edge[] } => {
+    const nodes: Node<GraphNodeData>[] = [
+      { id: "a-1", type: "shader_value", position: { x: 0, y: 0 }, data: { type: "shader_value", value: 0.25 } },
+      { id: "a_1", type: "shader_value", position: { x: 0, y: 80 }, data: { type: "shader_value", value: 0.75 } },
+      { id: "mix", type: "shader_mix", position: { x: 150, y: 0 }, data: { type: "shader_mix", dataType: "float", blendMode: "mix", factor: 0.5, clampFactor: true, floatA: 0.2, floatB: 0.8 } },
+      { id: "mr", type: "shader_map_range", position: { x: 300, y: 0 }, data: { type: "shader_map_range", interpolation: "stepped", clamp: true, value: 0.5, fromMin: 0, fromMax: 1, toMin: 0, toMax: 1, steps: 4 } },
+      { id: "cr", type: "shader_color_ramp", position: { x: 450, y: 0 }, data: { type: "shader_color_ramp", factor: 0.4, interpolation: "linear", stops: [{ id: "s0", position: 0, color: [0, 0, 0, 1] }, { id: "s1", position: 1, color: [1, 1, 1, 1] }] } },
+      { id: "nz", type: "shader_noise", position: { x: 450, y: 120 }, data: { type: "shader_noise", noiseType: "simplex", scale: 4, detail: 2, roughness: 0.5, distortion: 0.1 } },
+      { id: "bsdf", type: "shader_principled_bsdf", position: { x: 650, y: 0 }, data: { type: "shader_principled_bsdf", baseColor: [0.8, 0.8, 0.8, 1], metallic: 0.2, roughness: 0.4, ior: 1.45, alpha: 1, emissionColor: [0, 0, 0, 1], emissionStrength: 0 } },
+      { id: "out", type: "output", position: { x: 850, y: 0 }, data: { type: "output" } },
+    ]
+    const edges: Edge[] = [
+      { id: "e1", source: "a-1", target: "mix", sourceHandle: "value", targetHandle: "factor" },
+      { id: "e2", source: "a_1", target: "mix", sourceHandle: "value", targetHandle: "a" },
+      { id: "e3", source: "mix", target: "mr", sourceHandle: "result", targetHandle: "value" },
+      { id: "e4", source: "mr", target: "cr", sourceHandle: "value", targetHandle: "factor" },
+      { id: "e5", source: "cr", target: "bsdf", sourceHandle: "color", targetHandle: "base_color" },
+      { id: "e6", source: "nz", target: "bsdf", sourceHandle: "factor", targetHandle: "roughness" },
+      { id: "e7", source: "bsdf", target: "out", sourceHandle: "shader", targetHandle: "surface" },
+    ]
+    return { nodes, edges }
+  }
+
+  const replaceNodeData = (n: Node<GraphNodeData>, patch: Record<string, unknown>) => ({
+    type: "replace" as const,
+    id: n.id,
+    item: { ...n, data: { ...n.data, ...patch } as GraphNodeData },
+  })
+
+  it("routes shader_* slider/value edits through uniform-only updates without triggering recompiles", () => {
+    const { nodes, edges } = makeShaderGraph()
+    publishStructure([], nodes, edges)
+    const t0 = useProjectStore.getState().recompileTrigger
+    const onData = vi.fn()
+
+    // Pure value edits across Value, Mix (floatA), MapRange (steps), ColorRamp (factor), Noise (detail), BSDF (ior, emissionStrength)
+    let cur = processNodeChanges([replaceNodeData(nodes[0], { value: 0.9 })], nodes, edges, () => {}, onData)
+    cur = processNodeChanges([replaceNodeData(cur[1], { value: 0.15 })], cur, edges, () => {}, onData)
+    cur = processNodeChanges([replaceNodeData(cur[2], { floatA: 0.66 })], cur, edges, () => {}, onData)
+    cur = processNodeChanges([replaceNodeData(cur[3], { steps: 7 })], cur, edges, () => {}, onData)
+    cur = processNodeChanges([replaceNodeData(cur[4], { factor: 0.85 })], cur, edges, () => {}, onData)
+    cur = processNodeChanges([replaceNodeData(cur[5], { detail: 5, distortion: 0.7 })], cur, edges, () => {}, onData)
+    cur = processNodeChanges([replaceNodeData(cur[6], { ior: 1.7, emissionStrength: 2.5 })], cur, edges, () => {}, onData)
+
+    expect(onData).toHaveBeenCalledTimes(7)
+    expect(useProjectStore.getState().recompileTrigger).toBe(t0)
+
+    const u = useProjectStore.getState().uniformValues
+    expect(u["u_sn_val_a_1"]).toEqual({ type: "float", value: 0.15 })
+    expect(u["u_sn_val_a_1_2"]).toEqual({ type: "float", value: 0.9 })
+    expect(u["u_sn_mix_fa_mix"]).toEqual({ type: "float", value: 0.66 })
+    expect(u["u_sn_mr_steps_mr"]).toEqual({ type: "float", value: 7 })
+    expect(u["u_sn_cr_f_cr"]).toEqual({ type: "float", value: 0.85 })
+    expect(u["u_sn_nd_nz"]).toEqual({ type: "float", value: 5 })
+    expect(u["u_sn_ndist_nz"]).toEqual({ type: "float", value: 0.7 })
+    expect(u["u_sn_pbr_ior_bsdf"]).toEqual({ type: "float", value: 1.7 })
+    expect(u["u_sn_pbr_es_bsdf"]).toEqual({ type: "float", value: 2.5 })
+
+    // Structural changes (clamp toggle, mix dataType, map range interpolation) still classify structural
+    expect(classifyNodeChanges([replaceNodeData(cur[2], { blendMode: "overlay" })], cur).structural).toBe(true)
+    expect(classifyNodeChanges([replaceNodeData(cur[3], { clamp: false })], cur).structural).toBe(true)
+    expect(classifyNodeChanges([replaceNodeData(cur[5], { noiseType: "voronoi" })], cur).structural).toBe(true)
+  })
+
+  it("preserves user-tweaked uniform values across structural compiles unless the uniform type changed", () => {
+    const nodes: Node<GraphNodeData>[] = [
+      { id: "uf", type: "uniform", position: { x: 0, y: 0 }, data: { type: "uniform", uniformId: "gu1", name: "speed", uniformType: "float", defaultValue: 1.0 } },
+      { id: "val", type: "shader_value", position: { x: 100, y: 0 }, data: { type: "shader_value", value: 0.5 } },
+      { id: "out", type: "output", position: { x: 250, y: 0 }, data: { type: "output" } },
+    ]
+    const edges: Edge[] = [
+      { id: "e1", source: "val", target: "out", sourceHandle: "value", targetHandle: "surface" },
+    ]
+
+    compileAndPublish(nodes, edges)
+    useProjectStore.getState().mergeUniformValues({
+      u_sn_val_val: { type: "float", value: 0.99 },
+    })
+
+    // Add another node structurally — tweaked value with matching type is preserved
+    const nextNodes: Node<GraphNodeData>[] = [
+      ...nodes,
+      { id: "c", type: "shader_color", position: { x: 100, y: 100 }, data: { type: "shader_color", color: [0.1, 0.2, 0.3, 1] } },
+    ]
+    compileAndPublish(nextNodes, edges)
+    expect(useProjectStore.getState().uniformValues["u_sn_val_val"]).toEqual({ type: "float", value: 0.99 })
+
+    // Changing uniform type replaces the tweaked value with the new type default
+    useProjectStore.getState().mergeUniformValues({
+      u_sn_val_val: { type: "vec3", value: [1, 2, 3] },
+    })
+    compileAndPublish(nextNodes, edges)
+    expect(useProjectStore.getState().uniformValues["u_sn_val_val"]).toEqual({ type: "float", value: 0.5 })
   })
 })

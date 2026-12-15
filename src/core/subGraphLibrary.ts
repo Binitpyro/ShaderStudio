@@ -63,7 +63,6 @@ export const BUILTIN_FRESNEL_RIM: SubGraphDefinition = {
       type: "vec3",
       direction: "input",
       internalNodeId: "mat_rim",
-      internalHandleId: "normal",
       defaultValue: [0, 0, 1],
     },
     {
@@ -72,7 +71,6 @@ export const BUILTIN_FRESNEL_RIM: SubGraphDefinition = {
       type: "float",
       direction: "input",
       internalNodeId: "u_power",
-      internalHandleId: "value",
       defaultValue: 3.0,
     },
     {
@@ -81,7 +79,6 @@ export const BUILTIN_FRESNEL_RIM: SubGraphDefinition = {
       type: "color",
       direction: "input",
       internalNodeId: "u_color",
-      internalHandleId: "value",
       defaultValue: [0.2, 0.8, 1.0],
     },
   ],
@@ -92,7 +89,6 @@ export const BUILTIN_FRESNEL_RIM: SubGraphDefinition = {
       type: "color",
       direction: "output",
       internalNodeId: "mat_rim",
-      internalHandleId: "color",
     },
   ],
   nodes: [
@@ -154,7 +150,6 @@ export const BUILTIN_NOISE_GEN: SubGraphDefinition = {
       type: "vec2",
       direction: "input",
       internalNodeId: "mat_noise",
-      internalHandleId: "uv",
       defaultValue: [0, 0],
     },
     {
@@ -163,7 +158,6 @@ export const BUILTIN_NOISE_GEN: SubGraphDefinition = {
       type: "float",
       direction: "input",
       internalNodeId: "u_scale",
-      internalHandleId: "value",
       defaultValue: 10.0,
     },
     {
@@ -172,7 +166,6 @@ export const BUILTIN_NOISE_GEN: SubGraphDefinition = {
       type: "float",
       direction: "input",
       internalNodeId: "u_speed",
-      internalHandleId: "value",
       defaultValue: 1.0,
     },
   ],
@@ -183,7 +176,6 @@ export const BUILTIN_NOISE_GEN: SubGraphDefinition = {
       type: "float",
       direction: "output",
       internalNodeId: "mat_noise",
-      internalHandleId: "color",
     },
   ],
   nodes: [
@@ -252,7 +244,6 @@ export const BUILTIN_UV_DISTORTION: SubGraphDefinition = {
       type: "vec2",
       direction: "input",
       internalNodeId: "mat_distort",
-      internalHandleId: "uv",
       defaultValue: [0, 0],
     },
     {
@@ -261,7 +252,6 @@ export const BUILTIN_UV_DISTORTION: SubGraphDefinition = {
       type: "float",
       direction: "input",
       internalNodeId: "u_strength",
-      internalHandleId: "value",
       defaultValue: 0.05,
     },
     {
@@ -269,8 +259,8 @@ export const BUILTIN_UV_DISTORTION: SubGraphDefinition = {
       name: "Distortion Map",
       type: "texture",
       direction: "input",
-      internalNodeId: "tex_distort",
-      internalHandleId: "src",
+      internalNodeId: "mat_distort",
+      internalHandleId: "texture",
       defaultValue: null,
     },
   ],
@@ -281,7 +271,6 @@ export const BUILTIN_UV_DISTORTION: SubGraphDefinition = {
       type: "vec2",
       direction: "output",
       internalNodeId: "mat_distort",
-      internalHandleId: "output",
     },
   ],
   nodes: [
@@ -318,7 +307,7 @@ export const BUILTIN_UV_DISTORTION: SubGraphDefinition = {
   ],
   edges: [
     { id: "ue1", source: "mesh_plane", target: "mat_distort", targetHandle: "mesh" },
-    { id: "ue2", source: "tex_distort", target: "mat_distort" },
+    { id: "ue2", source: "tex_distort", target: "mat_distort", targetHandle: "texture" },
     { id: "ue3", source: "u_strength", target: "mat_distort" },
   ],
 }
@@ -371,6 +360,81 @@ export class SubGraphLibrary {
   public getMap(): Map<string, SubGraphDefinition> {
     return this.library
   }
+
+  public exportToJson(id: string): string {
+    const def = this.library.get(id)
+    if (!def) {
+      throw new Error(`Sub-graph "${id}" not found in library.`)
+    }
+    return exportSubGraphToJson(def)
+  }
+
+  public importFromJson(json: string): SubGraphDefinition {
+    const def = importSubGraphFromJson(json)
+    const existing = this.library.get(def.id)
+    if (existing?.isBuiltin) {
+      throw new Error(`Cannot overwrite built-in sub-graph "${def.id}".`)
+    }
+    this.register({ ...def, isBuiltin: false })
+    return this.library.get(def.id)!
+  }
+
+  public toJSON(): string {
+    const customDefs = Array.from(this.library.values()).filter((d) => !d.isBuiltin)
+    return JSON.stringify({ version: 1, subGraphs: customDefs }, null, 2)
+  }
+
+  public fromJSON(json: string): SubGraphDefinition[] {
+    const parsed = JSON.parse(json)
+    const items: unknown[] = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.subGraphs) ? parsed.subGraphs : []
+    const imported: SubGraphDefinition[] = []
+    for (const item of items) {
+      const def = validateSubGraphDefinition(item)
+      if (!this.library.get(def.id)?.isBuiltin) {
+        this.register({ ...def, isBuiltin: false })
+        imported.push(this.library.get(def.id)!)
+      }
+    }
+    return imported
+  }
+}
+
+export function validateSubGraphDefinition(data: unknown): SubGraphDefinition {
+  if (!data || typeof data !== "object") {
+    throw new Error("Sub-graph definition must be a JSON object.")
+  }
+  const obj = data as Record<string, any>
+  if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
+    throw new Error("Sub-graph definition requires a non-empty string 'id'.")
+  }
+  if (typeof obj.name !== "string" || obj.name.trim().length === 0) {
+    throw new Error("Sub-graph definition requires a non-empty string 'name'.")
+  }
+  if (!Array.isArray(obj.inputs) || !Array.isArray(obj.outputs) || !Array.isArray(obj.nodes) || !Array.isArray(obj.edges)) {
+    throw new Error("Sub-graph definition requires 'inputs', 'outputs', 'nodes', and 'edges' arrays.")
+  }
+  return {
+    id: obj.id.trim(),
+    name: obj.name.trim(),
+    description: typeof obj.description === "string" ? obj.description : "",
+    category: obj.category || "User",
+    isBuiltin: Boolean(obj.isBuiltin),
+    inputs: obj.inputs,
+    outputs: obj.outputs,
+    nodes: obj.nodes,
+    edges: obj.edges,
+    uniforms: Array.isArray(obj.uniforms) ? obj.uniforms : undefined,
+    version: typeof obj.version === "string" ? obj.version : "1.0.0",
+  }
+}
+
+export function exportSubGraphToJson(def: SubGraphDefinition): string {
+  return JSON.stringify(def, null, 2)
+}
+
+export function importSubGraphFromJson(json: string): SubGraphDefinition {
+  const parsed = JSON.parse(json)
+  return validateSubGraphDefinition(parsed)
 }
 
 export const subGraphLibrary = new SubGraphLibrary()

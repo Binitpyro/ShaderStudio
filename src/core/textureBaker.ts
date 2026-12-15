@@ -1,4 +1,91 @@
-import { createZipArchive, type ZipFileInput } from "@/utils/zipBuilder"
+import { calculateCrc32, createZipArchive, type ZipFileInput } from "@/utils/zipBuilder"
+
+function adler32(data: Uint8Array): number {
+  let s1 = 1
+  let s2 = 0
+  for (let i = 0; i < data.length; i++) {
+    s1 = (s1 + data[i]) % 65521
+    s2 = (s2 + s1) % 65521
+  }
+  return ((s2 << 16) | s1) >>> 0
+}
+
+function pngChunk(type: string, data: Uint8Array): Uint8Array {
+  const chunk = new Uint8Array(12 + data.length)
+  const view = new DataView(chunk.buffer)
+  view.setUint32(0, data.length, false)
+  for (let i = 0; i < 4; i++) chunk[4 + i] = type.charCodeAt(i)
+  chunk.set(data, 8)
+  const crc = calculateCrc32(chunk.subarray(4, 8 + data.length))
+  view.setUint32(8 + data.length, crc, false)
+  return chunk
+}
+
+/**
+ * Pure TypeScript uncompressed RGBA PNG encoder (valid zlib/DEFLATE stored stream).
+ * Used in headless/non-DOM environments and as WASM fallback so exported textures are always real PNGs.
+ */
+export function encodePngRgba(rgba: ArrayLike<number>, width: number, height: number): Uint8Array {
+  if (width <= 0 || height <= 0) {
+    throw new Error(`Invalid PNG dimensions: ${width}x${height}`)
+  }
+  const rowStride = width * 4
+  if (rgba.length !== rowStride * height) {
+    throw new Error(`RGBA buffer length ${rgba.length} does not match ${width}x${height}x4`)
+  }
+
+  const scanlines = new Uint8Array((rowStride + 1) * height)
+  for (let y = 0; y < height; y++) {
+    const dstRow = y * (rowStride + 1)
+    const srcRow = y * rowStride
+    scanlines[dstRow] = 0 // filter type 0 (None)
+    for (let i = 0; i < rowStride; i++) {
+      scanlines[dstRow + 1 + i] = rgba[srcRow + i]
+    }
+  }
+
+  const maxBlock = 65535
+  const blockCount = Math.max(1, Math.ceil(scanlines.length / maxBlock))
+  const zlib = new Uint8Array(2 + blockCount * 5 + scanlines.length + 4)
+  zlib[0] = 0x78
+  zlib[1] = 0x01
+  let offset = 2
+  for (let pos = 0; pos < scanlines.length || pos === 0; pos += maxBlock) {
+    const end = Math.min(pos + maxBlock, scanlines.length)
+    const len = end - pos
+    const isLast = end === scanlines.length
+    zlib[offset++] = isLast ? 1 : 0
+    zlib[offset++] = len & 0xff
+    zlib[offset++] = (len >>> 8) & 0xff
+    const nlen = ~len & 0xffff
+    zlib[offset++] = nlen & 0xff
+    zlib[offset++] = (nlen >>> 8) & 0xff
+    zlib.set(scanlines.subarray(pos, end), offset)
+    offset += len
+    if (isLast) break
+  }
+  new DataView(zlib.buffer).setUint32(offset, adler32(scanlines), false)
+
+  const ihdr = new Uint8Array(13)
+  const ihdrView = new DataView(ihdr.buffer)
+  ihdrView.setUint32(0, width, false)
+  ihdrView.setUint32(4, height, false)
+  ihdr[8] = 8 // 8-bit
+  ihdr[9] = 6 // RGBA
+
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+  const c1 = pngChunk("IHDR", ihdr)
+  const c2 = pngChunk("IDAT", zlib)
+  const c3 = pngChunk("IEND", new Uint8Array(0))
+
+  const out = new Uint8Array(sig.length + c1.length + c2.length + c3.length)
+  let cur = 0
+  for (const part of [sig, c1, c2, c3]) {
+    out.set(part, cur)
+    cur += part.length
+  }
+  return out
+}
 
 export type PbrResolution = 512 | 1024 | 2048 | 4096
 
@@ -175,14 +262,13 @@ async function bufferToImageItem(
   description: string
 ): Promise<PbrMapItem> {
   if (typeof document === "undefined") {
-    // Node / non-DOM mock
-    const fakeBlob = new Blob([buffer as unknown as BlobPart], { type: "image/png" })
+    const pngBytes = encodePngRgba(buffer, width, height)
     return {
       id,
       title,
       description,
-      blob: fakeBlob,
-      dataUrl: "",
+      blob: new Blob([pngBytes as unknown as BlobPart], { type: "image/png" }),
+      dataUrl: bytesToDataUrl(pngBytes),
       width,
       height,
     }
@@ -223,9 +309,12 @@ const MAP_META: Record<PbrMapItem["id"], [title: string, description: string]> =
 }
 
 function bytesToDataUrl(png: Uint8Array): string {
-  let bin = ""
-  for (let i = 0; i < png.length; i += 0x8000) bin += String.fromCharCode(...png.subarray(i, i + 0x8000))
-  return `data:image/png;base64,${btoa(bin)}`
+  if (typeof btoa === "function") {
+    let bin = ""
+    for (let i = 0; i < png.length; i += 0x8000) bin += String.fromCharCode(...png.subarray(i, i + 0x8000))
+    return `data:image/png;base64,${btoa(bin)}`
+  }
+  return `data:image/png;base64,${Buffer.from(png).toString("base64")}`
 }
 
 /**

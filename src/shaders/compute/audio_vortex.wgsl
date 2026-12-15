@@ -41,6 +41,14 @@ fn hash31(p: f32) -> vec3<f32> {
   return vec3<f32>(x, y, z) * 2.0 - vec3<f32>(1.0, 1.0, 1.0);
 }
 
+fn safeNormalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let lenSq = dot(v, v);
+  if (lenSq > 1.0e-12) {
+    return v * inverseSqrt(lenSq);
+  }
+  return fallback;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let index = global_id.x;
@@ -52,7 +60,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
   if (params.reset > 0.5 || p.life <= 0.0) {
     let seed = f32(index) + params.time * 123.45;
-    let dir = normalize(hash31(seed));
+    let dir = safeNormalize(hash31(seed), vec3<f32>(0.0, 1.0, 0.0));
     let r = pow(hash11(seed + 5.0), 0.5) * 1.8;
     p.position = dir * r;
     p.velocity = cross(dir, vec3<f32>(0.0, 1.0, 0.0)) * 0.5;
@@ -64,11 +72,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
   let pos = p.position;
   let dist = length(pos);
-  let dir = normalize(pos);
+  let dir = safeNormalize(pos, vec3<f32>(0.0));
 
   // 1. Vortex Tangential Force (Angular speed boosted by mid/high frequencies)
   let up = vec3<f32>(0.0, 1.0, 0.0);
-  let tangent = normalize(cross(up, pos));
+  let tangent = safeNormalize(cross(up, pos), vec3<f32>(0.0));
   let vortexSpeed = (params.speed * 2.0 + params.audioMid * 3.5 + params.audioTreble * 2.0);
   let vortexForce = tangent * (vortexSpeed / max(0.2, dist));
 

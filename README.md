@@ -12,11 +12,12 @@
 <p align="center">
   <img src="https://img.shields.io/badge/WebGPU-WGSL-blue?style=flat-square" alt="WebGPU WGSL" />
   <img src="https://img.shields.io/badge/WebGL2-GLSL_ES_3.00-orange?style=flat-square" alt="WebGL2 GLSL" />
-  <img src="https://img.shields.io/badge/Three.js-r178-black?style=flat-square" alt="Three.js" />
+  <img src="https://img.shields.io/badge/Three.js-0.187-black?style=flat-square" alt="Three.js" />
+  <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/MCP_Server-Enabled-purple?style=flat-square" alt="MCP Server" />
   <img src="https://img.shields.io/badge/Local_AI-Ollama_%7C_LM_Studio-emerald?style=flat-square" alt="Local AI" />
-  <img src="https://img.shields.io/badge/Tests-2237_Passed-brightgreen?style=flat-square" alt="Tests" />
-  <img src="https://img.shields.io/badge/TypeScript-5.9-blue?style=flat-square" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/Tests-Vitest_%2B_Cargo-brightgreen?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/TypeScript-7.0-blue?style=flat-square" alt="TypeScript" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License MIT" />
 </p>
 
@@ -32,11 +33,14 @@ Whether you are designing procedural materials for **Unity**, **Godot**, or **Th
 
 ## ✨ Production Engine Capabilities
 
-### 🤖 1. Agentic AI Visual Sandbox & MCP Server
-Shader Studio features a complete closed-loop AI runtime that empowers language models to see, inspect, and iterate on shader code in real time:
-- **Universal Model Context Protocol (MCP) Server (`scripts/mcp-server.js`)**: Connect Cursor, Claude Desktop, or Antigravity directly to your running canvas via stdio JSON-RPC. External agents can call `render_shader`, `get_viewport_snapshot`, `get_bridge_status`, `list_templates`, `load_template`, and `transpile_shader`.
-- **Integrated In-App Copilot (`src/components/sidebars/AICopilotSidebar.tsx`)**: Multi-provider AI assistant supporting cloud models (Anthropic Claude, Google Gemini, OpenAI) and local zero-cost models (**Ollama** on `localhost:11434`, **LM Studio** on `localhost:1234`).
-- **Autonomous Vision Loop & Auto-Fix**: The AI compiles shader code, captures high-resolution viewport frames (`POST /api/agent/capture`), inspects GPU error diagnostics, and self-corrects broken shaders automatically.
+### 🤖 1. Agentic AI Visual Sandbox, Unified Tools & MCP Server
+Shader Studio features a closed-loop AI runtime built around a single unified tool registry (`src/core/ai/tools/schemas.ts`, `executor.ts`, `checkpointManager.ts`) shared by both the in-app Copilot and the external MCP server:
+- **19 Unified AI Tools**:
+  - *Inspection*: `get_project_state`, `read_shader`, `get_diagnostics`, `capture_viewport`, `get_graph`, `list_uniforms`, `get_render_settings`, `list_templates`
+  - *Reversible Edits*: `patch_shader`, `set_uniforms`, `upsert_graph_nodes`, `connect_graph_edges`, `remove_graph_nodes`, `set_environment`, `set_render_settings`, `set_backend`, `transpile_shader`
+  - *Approval-Gated Writes*: `write_shader`, `load_template` (require explicit user approval when invoked from Copilot; backed by reversible `WorkspaceCheckpoint` snapshots and Monaco edit locks)
+- **Integrated In-App Copilot (`src/components/sidebars/AICopilotSidebar.tsx`)**: Multi-turn agentic chat with live SSE/NDJSON streaming, persistent Dexie thread history (`aiThreads`), automatic diagnostic recovery (`maxAutoFixRetries`), vision-gated screenshot critique, cloud providers (Anthropic Claude, Google Gemini, OpenAI, custom OpenAI-compatible endpoints), and local models (**Ollama** on `localhost:11434`, **LM Studio** on `localhost:1234`).
+- **Universal Model Context Protocol (MCP) Server (`scripts/mcp-server.js`)**: Exposes all 19 unified tools plus `get_bridge_status` over stdio JSON-RPC so Cursor, Claude Desktop, Windsurf, or Antigravity can inspect, edit, capture, and transpile live shaders through the local bridge (`scripts/bridge.js`).
 
 ### 🎨 2. Commercial Game Engine Transpiler
 Export your procedural shaders directly into production-ready game engine formats with one click in the Export Modal:
@@ -189,29 +193,24 @@ npm run build:all
 - `dev.bat` starts a dev session: installs dependencies on first run, runs `npm run dev` and opens the browser.
 - `build-exe.bat` builds `ShaderStudio.exe` (`npm run build:exe`) and shows it in Explorer. It needs Rust installed.
 
-#### 2. Standalone Windows Executable (.exe)
-`npm run build:exe` compiles `crates/shaderstudio_desktop` into a **single, portable, zero-dependency `ShaderStudio.exe`** that embeds all HTML, CSS, JavaScript, and WebAssembly assets in-memory. The executable is written to the repository root as `ShaderStudio.exe`:
+#### 2. Standalone Windows Executable (`ShaderStudio.exe`)
+`npm run build:exe` compiles the Tauri v2 desktop application (`src-tauri/`) into a **standalone release Windows executable** (`ShaderStudio.exe` in the repository root) powered by native WebView2, native file dialogs, OS keychain credential storage, and a system tray icon:
 ```bash
 npm run build:exe
 # or: node scripts/build-exe.js
 # flag: --full (rebuild dist/ first; dist/ is built automatically if it is missing)
 ```
 
-**Running `ShaderStudio.exe`:**
-* **Desktop Mode**: Simply double-click `ShaderStudio.exe`. It automatically starts an in-memory HTTP server and launches your default browser.
-* **Command Line Options**:
-  ```cmd
-  ShaderStudio.exe                  # Default port: 8650 (next free port if busy)
-  ShaderStudio.exe --port 9000      # Custom port
-  ShaderStudio.exe --headless       # Run server without launching browser window
-  ```
+Double-click `ShaderStudio.exe` or pass a `.shaderstudio` project file path as a CLI argument (or via OS `.shaderstudio` file association) to launch directly into that project.
 
-#### 3. Tauri Desktop App (`src-tauri/`)
-The Tauri shell runs the same Vite frontend in a native window:
-* `npm run tauri:dev`: runs `npm run dev` (http://localhost:5173) and opens the app window (`tauri dev`).
-* `npm run tauri:build`: runs `tauri build`, which first runs `npm run build` (`beforeBuildCommand`). The bundled frontend is read from `dist/`.
-
-Project save and open go through native file dialogs. Project paths must end in `.shaderstudio` or `.json`, and double extensions such as `evil.exe.json` are rejected. A file is read or written only if it was picked in a dialog during that session, plus the app's default `Documents/ShaderStudio/untitled.shaderstudio` path (`src-tauri/src/commands/fs_dialog.rs`).
+#### 3. Tauri v2 Desktop Architecture (`src-tauri/`)
+The native desktop shell runs the Vite + WebAssembly frontend inside a hardened Tauri v2 container (`com.shaderstudio.app`):
+* `npm run tauri:dev`: starts Vite (`http://localhost:5173`) and opens the native desktop window (`tauri dev`).
+* `npm run tauri:build`: builds `dist/` (`npm run build`) and packages platform installers (NSIS/MSI on Windows, DMG/App on macOS, AppImage/deb on Linux).
+* **OS Keychain Secret Storage (`src-tauri/src/commands/secrets.rs`)**: Cloud/custom API keys are stored natively via the `keyring` crate (Windows Credential Manager, macOS Keychain, Linux Secret Service) under `"com.shaderstudio.app"` scoped strictly to `"gemini"`, `"anthropic"`, `"openai"`, and `"custom"` — never persisted to `localStorage` in desktop builds.
+* **Native HTTP & Streaming Proxy (`src-tauri/src/commands/http.rs`)**: `reqwest` + Tauri IPC `Channel` streams AI responses natively without browser CORS restrictions, with SSRF IP filtering, redirect blocking, and abort cancellation.
+* **Scoped Atomic File I/O (`src-tauri/src/commands/fs_dialog.rs`)**: Project open/save uses native file dialogs that record chosen paths in a session `PickedPaths` allowlist, enforces a 64 MB project limit and `.shaderstudio`/`.json` extension rules (rejecting `..` traversal and double extensions), and writes via sibling `.tmp` files with atomic rename/replace. Binary/source exports (`.png`, `.webm`, `.gltf`, `.zip`, `.wgsl`, `.glsl`) open a fresh native save dialog via `save_export_binary_native`.
+* **Single-Instance, File Associations, Logging & Security**: Enforces a single desktop instance (`tauri-plugin-single-instance`) forwarding `.shaderstudio` CLI/double-click launches, writes rotating logs + `crash.log` panic reports to the OS app log directory (`tauri-plugin-log`), registers `.shaderstudio` file associations, prepares `tauri-plugin-updater` configuration, and enforces a strict Content Security Policy.
 
 ---
 
@@ -219,7 +218,7 @@ Project save and open go through native file dialogs. Project paths must end in 
 
 Open the **Copilot** tab in the left activity bar, then:
 1. Pick a provider: Anthropic Claude, Google Gemini, OpenAI, Ollama, LM Studio or a custom OpenAI-compatible endpoint.
-2. Cloud providers: paste your key into **API key**. Keys stay in memory for the session only, unless you turn on **Remember keys on this device**, which stores them in this browser's local storage.
+2. Cloud providers: paste your key into **API key**. In the browser, keys stay in memory for the session unless you enable **Remember keys on this device** (`localStorage`). In the Tauri desktop app, keys are stored securely in your OS keychain and never written to `localStorage`.
 3. Local providers (Ollama, LM Studio, custom): check the **Endpoint URL**. No key is needed.
 
 If a local server blocks browser requests (CORS), the app retries through the bridge (`npm run bridge`). The bridge only reaches local ports 11434, 1234 and 8080. For any other port, start it with `SHADER_STUDIO_PROXY_LOCAL_PORTS=<port>`, and the Copilot tells you so if it is blocked.
@@ -281,11 +280,11 @@ To edit shader files directly in VS Code or Cursor with live hot-reloading:
 | `npm run build` | Runs TypeScript compilation (`tsc -b`) and builds production assets with Vite. |
 | `npm run preview` | Previews the production build locally. |
 | `npm run typecheck` | Validates TypeScript types across the entire project without emitting code. |
-| `npm run test` | Executes the complete Vitest test suite (**2,237 tests across 95 test files**). |
+| `npm run test` | Executes the complete Vitest unit, integration, and regression test suite. |
 | `npm run bridge` | Starts the WebSocket local IDE file synchronizer & agent bridge (`scripts/bridge.js`). |
 | `npm run mcp` | Starts the stdio MCP server (`scripts/mcp-server.js`) for an AI client. |
 | `npm run build:all` | Full production build: WebAssembly (`wasm-pack`), typecheck, and Vite bundle (`scripts/build-all.js`). |
-| `npm run build:exe` | Builds the standalone `ShaderStudio.exe` in the repository root (`scripts/build-exe.js`). |
+| `npm run build:exe` | Builds the standalone Tauri WebView2 `ShaderStudio.exe` in the repository root (`scripts/build-exe.js`). |
 | `npm run tauri:dev` | Runs the Tauri desktop app in development mode (`tauri dev`). |
 | `npm run tauri:build` | Builds the Tauri desktop app (`tauri build`). |
 
@@ -293,7 +292,7 @@ To edit shader files directly in VS Code or Cursor with live hot-reloading:
 
 ## 🧪 Testing & Quality Assurance
 
-Shader Studio maintains an exhaustive automated test suite with **2,237 unit, integration, and end-to-end tests** across 95 test files:
+Shader Studio maintains exhaustive automated TypeScript (Vitest) and Rust (Cargo) test suites across `tests/`, `src/**/__tests__/`, `crates/shaderstudio_wasm/`, and `src-tauri/`:
 
 - **Tier 1 (Feature Integrations)**: GPU uniform buffer alignment (16-byte WGSL rules), topological graph compiler sorting, multi-pass post-processing chains, texture sampler bindings, real-time FFT audio pipeline, compute simulation pipelines, and closed-loop agent RPC execution.
 - **Tier 2 (Boundary & Corner Cases)**: Context/device loss recovery, empty graph states, malformed uniform declarations, invalid texture paths, network 404 fallbacks, and rapid backend switching.

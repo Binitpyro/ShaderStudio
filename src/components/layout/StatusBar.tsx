@@ -2,7 +2,6 @@ import { useLayoutStore } from "@/stores/layoutStore"
 import { useProjectStore } from "@/stores/projectStore"
 import { useFileSystemStore } from "@/stores/fileSystemStore"
 import { parseDiagnosticErrors } from "@/utils/diagnosticParser"
-import { Switch } from "@/components/ui"
 import { ShortcutTip } from "./ShortcutTip"
 import { Terminal } from "lucide-react"
 import { cn } from "@/lib/utils"
@@ -14,8 +13,6 @@ export function StatusBar() {
   const lastCompileError = useProjectStore((state) => state.lastCompileError)
   const activeBackend = useProjectStore((state) => state.activeBackend)
   const activeEditorTab = useProjectStore((state) => state.activeEditorTab)
-  const autoCompile = useProjectStore((state) => state.autoCompile)
-  const setAutoCompile = useProjectStore((state) => state.setAutoCompile)
 
   const bridgeConnected = useFileSystemStore((state) => state.bridgeConnected)
 
@@ -49,11 +46,6 @@ export function StatusBar() {
             </span>
           </button>
         </ShortcutTip>
-
-        <label className="flex cursor-pointer items-center gap-1.5">
-          <Switch checked={autoCompile} onCheckedChange={setAutoCompile} className="scale-90" />
-          <span>Auto-compile</span>
-        </label>
       </div>
 
       <div className="flex items-center gap-3">

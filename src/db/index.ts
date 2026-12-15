@@ -1,5 +1,6 @@
 import Dexie, { type EntityTable } from "dexie"
 import type { ProjectData, BackendType, UniformValue } from "@/stores/projectStore"
+import type { AIConversationTurn, AIProvider, ChatMessage, WorkspaceCheckpoint } from "@/core/ai/types"
 
 export interface ShaderSnapshot {
   id?: number
@@ -10,6 +11,20 @@ export interface ShaderSnapshot {
 
 export interface SavedProject extends ProjectData {
   id?: number
+}
+
+export interface SavedAiThread {
+  id: string
+  projectId?: string | null
+  title: string
+  backend: BackendType
+  provider: AIProvider
+  model: string
+  turns: AIConversationTurn[]
+  conversationHistory: ChatMessage[]
+  checkpoints: WorkspaceCheckpoint[]
+  createdAt: number
+  updatedAt: number
 }
 
 function newProjectId(): string {
@@ -28,6 +43,7 @@ export interface AutosaveRow {
 class ShaderStudioDB extends Dexie {
   snapshots!: EntityTable<ShaderSnapshot, "id">
   projects!: EntityTable<SavedProject, "id">
+  aiThreads!: EntityTable<SavedAiThread, "id">
   autosave!: EntityTable<AutosaveRow, "key">
   constructor() {
     super("ShaderStudioDB")
@@ -50,10 +66,17 @@ class ShaderStudioDB extends Dexie {
             if (!project.projectId) project.projectId = newProjectId()
           })
       )
-    // v4: autosave table for crash recovery.
+    // v4: add aiThreads table for persistent multi-turn Copilot conversations without altering existing tables.
     this.version(4).stores({
       snapshots: "++id, path, timestamp, [path+timestamp]",
       projects: "++id, projectId, name, updatedAt",
+      aiThreads: "id, projectId, updatedAt, createdAt",
+    })
+    // v5: autosave table for crash recovery.
+    this.version(5).stores({
+      snapshots: "++id, path, timestamp, [path+timestamp]",
+      projects: "++id, projectId, name, updatedAt",
+      aiThreads: "id, projectId, updatedAt, createdAt",
       autosave: "key",
     })
   }
@@ -79,8 +102,39 @@ export async function clearAutosave() {
   await db.autosave.delete(AUTOSAVE_KEY)
 }
 
+export const MAX_SNAPSHOTS = 50
+
+export interface SnapshotTable {
+  add(row: ShaderSnapshot): Promise<unknown>
+  count(): Promise<number>
+  orderBy(index: string): {
+    limit(n: number): {
+      primaryKeys(): Promise<number[]>
+    }
+  }
+  bulkDelete(keys: number[]): Promise<unknown>
+}
+
+export async function saveSnapshotTo(
+  table: SnapshotTable,
+  path: string,
+  content: string,
+  maxSnapshots = MAX_SNAPSHOTS
+): Promise<void> {
+  await table.add({ path, content, timestamp: Date.now() })
+  if (maxSnapshots <= 0) return
+  const total = await table.count()
+  const excess = total - maxSnapshots
+  if (excess > 0) {
+    const oldestKeys = await table.orderBy("timestamp").limit(excess).primaryKeys()
+    if (oldestKeys.length > 0) {
+      await table.bulkDelete(oldestKeys)
+    }
+  }
+}
+
 export async function saveSnapshot(path: string, content: string) {
-  await db.snapshots.add({ path, content, timestamp: Date.now() })
+  await saveSnapshotTo(db.snapshots as unknown as SnapshotTable, path, content)
 }
 
 export async function getLatestSnapshot(path: string) {
@@ -105,14 +159,23 @@ export async function upsertProject(table: ProjectTable, data: ProjectData): Pro
   else existing = await table.where("name").equals(data.name).first()
 
   if (existing && existing.id !== undefined) {
+    const createdAt =
+      typeof existing.createdAt === "number" && Number.isFinite(existing.createdAt) && existing.createdAt > 0
+        ? existing.createdAt
+        : typeof data.createdAt === "number" && Number.isFinite(data.createdAt) && data.createdAt > 0
+          ? data.createdAt
+          : now
     await table.update(existing.id, {
       ...data,
       projectId: existing.projectId ?? data.projectId ?? newProjectId(),
+      createdAt,
       updatedAt: now,
     })
     return existing.id
   }
-  const id = await table.add({ ...data, projectId: data.projectId ?? newProjectId(), createdAt: now, updatedAt: now })
+  const createdAt =
+    typeof data.createdAt === "number" && Number.isFinite(data.createdAt) && data.createdAt > 0 ? data.createdAt : now
+  const id = await table.add({ ...data, projectId: data.projectId ?? newProjectId(), createdAt, updatedAt: now })
   return id as number
 }
 
@@ -171,6 +234,71 @@ export async function deleteProject(projectIdOrLegacyName: string) {
 }
 
 // ---------------------------------------------------------------------------
+// Copilot AI thread persistence
+// ---------------------------------------------------------------------------
+
+export interface AiThreadTable {
+  get(id: string): Promise<SavedAiThread | undefined>
+  put(row: SavedAiThread): Promise<unknown>
+  delete(id: string): Promise<unknown>
+  toArray(): Promise<SavedAiThread[]>
+  where(index: string): { equals(value: unknown): { toArray(): Promise<SavedAiThread[]> } }
+}
+
+export async function upsertAiThread(
+  thread: Omit<SavedAiThread, "createdAt" | "updatedAt"> & { createdAt?: number; updatedAt?: number },
+  table: AiThreadTable = db.aiThreads as unknown as AiThreadTable
+): Promise<SavedAiThread> {
+  const now = Date.now()
+  const existing = await table.get(thread.id)
+  const createdAt =
+    existing && typeof existing.createdAt === "number" && Number.isFinite(existing.createdAt) && existing.createdAt > 0
+      ? existing.createdAt
+      : typeof thread.createdAt === "number" && Number.isFinite(thread.createdAt) && thread.createdAt > 0
+        ? thread.createdAt
+        : now
+
+  const record: SavedAiThread = {
+    ...thread,
+    title: (thread.title || "Untitled thread").trim().slice(0, 200) || "Untitled thread",
+    turns: Array.isArray(thread.turns) ? thread.turns : [],
+    conversationHistory: Array.isArray(thread.conversationHistory) ? thread.conversationHistory : [],
+    checkpoints: Array.isArray(thread.checkpoints) ? thread.checkpoints : [],
+    createdAt,
+    updatedAt: now,
+  }
+  await table.put(record)
+  return record
+}
+
+export async function getAiThread(
+  id: string,
+  table: AiThreadTable = db.aiThreads as unknown as AiThreadTable
+): Promise<SavedAiThread | null> {
+  if (!id) return null
+  return (await table.get(id)) ?? null
+}
+
+export async function listAiThreads(
+  projectId?: string | null,
+  table: AiThreadTable = db.aiThreads as unknown as AiThreadTable
+): Promise<SavedAiThread[]> {
+  const rows =
+    typeof projectId === "string" && projectId.length > 0
+      ? await table.where("projectId").equals(projectId).toArray()
+      : await table.toArray()
+  return [...rows].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+}
+
+export async function deleteAiThread(
+  id: string,
+  table: AiThreadTable = db.aiThreads as unknown as AiThreadTable
+): Promise<void> {
+  if (!id) return
+  await table.delete(id)
+}
+
+// ---------------------------------------------------------------------------
 // .shaderstudio / .json import validation
 // ---------------------------------------------------------------------------
 
@@ -181,7 +309,7 @@ const BACKENDS: readonly BackendType[] = ["webgpu", "webgl2", "threejs"]
 const AUDIO_BANDS = ["bass", "mid", "treble", "beat", "level"]
 const AUDIO_SOURCES = ["builtin", "file", "mic"]
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"])
-const SAFE_TEXTURE_SRC = /^(data:image\/|blob:|https:\/\/)/i
+const SAFE_TEXTURE_SRC = /^(?:data:image\/|blob:|https:\/\/|\/environments\/(?!.*\.\.)[^\\?#\s]+$)/i
 const NUM_LIMIT = 1e6
 
 export type ProjectImportResult =
@@ -190,6 +318,7 @@ export type ProjectImportResult =
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= NUM_LIMIT
+const isFiniteTimestamp = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0
 
 function fail(error: string): ProjectImportResult {
   return { ok: false, error: `Invalid project file: ${error}` }
@@ -235,7 +364,7 @@ function checkUniformMap(path: string, v: unknown): string | null {
 
 const ENV_NUMBERS = ["exposure", "rotation", "backgroundBlur", "timeOfDay", "mieScattering", "mieTurbidity", "sunIntensity", "sunDiscSize"] as const
 
-/** Known fields only, typed and range-checked. customTextureSrc is dropped (with a warning) unless data:image/*, blob: or https:. */
+/** Known fields only, typed and range-checked. customTextureSrc is dropped (with a warning) unless data:image/*, blob:, https: or /environments/*. */
 function sanitizeEnvironment(raw: unknown, warnings: string[]): { value?: Record<string, unknown>; error?: string } {
   if (!isObj(raw)) return { error: "environmentSettings must be an object" }
   const out: Record<string, unknown> = {}
@@ -259,7 +388,7 @@ function sanitizeEnvironment(raw: unknown, warnings: string[]): { value?: Record
   }
   if (raw.customTextureSrc !== undefined && raw.customTextureSrc !== "") {
     if (typeof raw.customTextureSrc === "string" && SAFE_TEXTURE_SRC.test(raw.customTextureSrc)) out.customTextureSrc = raw.customTextureSrc
-    else warnings.push("environmentSettings.customTextureSrc was removed: only data:image/*, blob: and https: URLs are allowed")
+    else warnings.push("environmentSettings.customTextureSrc was removed: only data:image/*, blob:, https: and /environments/ URLs are allowed")
   }
   return { value: out }
 }
@@ -471,8 +600,8 @@ function validateProject(rawInput: unknown, mode: "import" | "stored"): ProjectI
     environmentSettings,
     memoryBudget,
     projectId: stored && typeof raw.projectId === "string" ? raw.projectId : newProjectId(),
-    createdAt: stored && isFiniteNum(raw.createdAt) ? raw.createdAt : now,
-    updatedAt: stored && isFiniteNum(raw.updatedAt) ? raw.updatedAt : now,
+    createdAt: stored && isFiniteTimestamp(raw.createdAt) ? raw.createdAt : now,
+    updatedAt: stored && isFiniteTimestamp(raw.updatedAt) ? raw.updatedAt : now,
   } as ProjectData
   return { ok: true, data, warnings, fileProjectId: typeof raw.projectId === "string" && raw.projectId !== "" ? raw.projectId : undefined }
 }
@@ -481,7 +610,7 @@ function validateProject(rawInput: unknown, mode: "import" | "stored"): ProjectI
  * Validate parsed .shaderstudio JSON and return a sanitized ProjectData with a FRESH projectId (an import can never
  * overwrite an existing project). Deep-checks graph nodes/edges, uniforms, audio, memory budget and environment
  * settings; strips __proto__ / constructor / prototype keys at every nesting level; drops an environment
- * customTextureSrc that is not a data:image/*, blob: or https: URL (reported in warnings). Never throws.
+ * customTextureSrc that is not a data:image/*, blob:, https: or /environments/ URL (reported in warnings). Never throws.
  */
 export function validateProjectImport(raw: unknown): ProjectImportResult {
   return validateProject(raw, "import")

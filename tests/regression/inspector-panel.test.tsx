@@ -152,13 +152,50 @@ describe("EnvironmentSection", () => {
     expect(useProjectStore.getState().environmentSettings.showSkybox).toBe(true)
   })
 
-  it("custom preset reveals the skymap loader and applies a URL", () => {
+  it("custom preset reveals the skymap loader, accepts safe URLs, and rejects unsafe URLs", () => {
     render(<EnvironmentSection />)
     expect(screen.queryByLabelText("Skymap URL")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Custom" }))
+
+    fireEvent.change(screen.getByLabelText("Skymap URL"), { target: { value: "javascript:alert(1)" } })
+    fireEvent.click(screen.getByRole("button", { name: "Load" }))
+    expect(screen.getByRole("alert").textContent).toContain("https://")
+    expect(useProjectStore.getState().environmentSettings.customTextureSrc).toBeUndefined()
+
+    fireEvent.change(screen.getByLabelText("Skymap URL"), { target: { value: "/environments/../secret.jpg" } })
+    fireEvent.click(screen.getByRole("button", { name: "Load" }))
+    expect(useProjectStore.getState().environmentSettings.customTextureSrc).toBeUndefined()
+
     fireEvent.change(screen.getByLabelText("Skymap URL"), { target: { value: " https://x/p.jpg " } })
     fireEvent.click(screen.getByRole("button", { name: "Load" }))
+    expect(screen.queryByRole("alert")).toBeNull()
     expect(useProjectStore.getState().environmentSettings).toMatchObject({ preset: "custom", customTextureSrc: "https://x/p.jpg" })
+  })
+
+  it("custom preset allows selecting and stepping through cloudy skymaps", () => {
+    render(<EnvironmentSection />)
+    fireEvent.click(screen.getByRole("button", { name: "Custom" }))
+    const select = screen.getByLabelText("Cloudy sky selection") as HTMLSelectElement
+    expect(select).toBeDefined()
+    expect(select.options.length).toBe(26)
+
+    fireEvent.change(select, { target: { value: "/environments/cloudy/cloudy_03.jpg" } })
+    expect(useProjectStore.getState().environmentSettings).toMatchObject({
+      preset: "custom",
+      customTextureSrc: "/environments/cloudy/cloudy_03.jpg",
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Next" }))
+    expect(useProjectStore.getState().environmentSettings).toMatchObject({
+      preset: "custom",
+      customTextureSrc: "/environments/cloudy/cloudy_04.jpg",
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }))
+    expect(useProjectStore.getState().environmentSettings).toMatchObject({
+      preset: "custom",
+      customTextureSrc: "/environments/cloudy/cloudy_03.jpg",
+    })
   })
 })
 

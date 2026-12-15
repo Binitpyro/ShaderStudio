@@ -568,7 +568,7 @@ void main() { fragColor = u_lightColor * u_metallic; }`)
         "point u_scale = point(0.0, 0.0, 0.0)",
         "float u_gain = 2.5",
         "point st = point(u, v, 0.0) / point(1.0, 1.0, 0.0);",
-        "float t = fmod(time * 0.5);",
+        "float t = fmod(time * 0.5, 1.0);",
         "color tint = color(st.x, st.y, t);",
         "BSDF = finalColor * diffuse(N);",
       ]) {
@@ -589,19 +589,18 @@ void main() { fragColor = u_lightColor * u_metallic; }`)
   })
 
   describe("glTF 2.0 material export", () => {
-    it("emits asset metadata and toggles KHR_materials_pbrSpecularGlossiness vs KHR_materials_unlit", () => {
+    it("emits asset metadata and toggles glTF 2.0 core pbrMetallicRoughness vs KHR_materials_unlit", () => {
       const pbr = exportGltf2Material("GoldPBR", false)
       expect(pbr.gltfJson.asset.version).toBe("2.0")
       expect(pbr.gltfJson.asset.generator).toBe("ShaderStudio-glTF-Exporter")
-      expect(pbr.extensionsUsed).toContain("KHR_materials_pbrSpecularGlossiness")
-      expect(pbr.extensionsUsed).not.toContain("KHR_materials_unlit")
+      expect(pbr.extensionsUsed).toEqual([])
       expect(pbr.gltfJson.materials[0].name).toBe("GoldPBR")
-      expect(pbr.gltfJson.materials[0].extensions.KHR_materials_pbrSpecularGlossiness).toBeDefined()
+      expect(pbr.gltfJson.materials[0].pbrMetallicRoughness).toBeDefined()
+      expect(pbr.gltfJson.materials[0].extensions?.KHR_materials_pbrSpecularGlossiness).toBeUndefined()
 
       const unlit = exportGltf2Material("NeonSign", true)
       expect(unlit.extensionsUsed).toContain("KHR_materials_unlit")
-      expect(unlit.extensionsUsed).not.toContain("KHR_materials_pbrSpecularGlossiness")
-      expect(unlit.gltfJson.materials[0].extensions.KHR_materials_unlit).toEqual({})
+      expect(unlit.gltfJson.materials[0].extensions?.KHR_materials_unlit).toEqual({})
     })
 
     it("embeds baked maps as images and binds them to material slots", () => {
@@ -698,7 +697,11 @@ void main() { fragColor = u_lightColor * u_metallic; }`)
       expect(pkg.packageJson.peerDependencies.three).toBe(">=0.150.0")
       expect(pkg.tsconfigJson.compilerOptions).toMatchObject({ declaration: true, strict: true, outDir: "./dist" })
       expect(pkg.readmeMd).toContain("# @shaderstudio/hologram-fx")
-      for (const s of ["export const shaderSource =", "export interface MaterialUniforms", "export function createMaterial(renderer: any)"]) {
+      for (const s of [
+        "export const shaderSource =",
+        "export interface MaterialUniforms",
+        "export function createMaterial(renderer?: THREE.WebGLRenderer | null)",
+      ]) {
         expect(pkg.indexTs).toContain(s)
       }
       const defaults = generateNpmPackage("@shaderstudio/hologram", "void main() {}")
@@ -749,7 +752,7 @@ void main() { fragColor = u_lightColor * u_metallic; }`)
       expect(pkg.name).toBe("@shaderstudio/zip-verify")
       expect(pkg.description).toBe("Zip Verification Package")
       expect(pkg.peerDependencies.three).toBe(">=0.150.0")
-      expect(text(files.get("src/index.ts")!)).toContain("createMaterial(renderer: any): THREE.ShaderMaterial")
+      expect(text(files.get("src/index.ts")!)).toContain("createMaterial(renderer?: THREE.WebGLRenderer | null): THREE.ShaderMaterial")
       expect(text(files.get("src/index.ts")!)).toContain(JSON.stringify(shader))
     })
 
@@ -811,8 +814,9 @@ void main() { fragColor = u_lightColor * u_metallic; }`)
       )
       expect(proj.name).toBe("WaterRipples")
       expect(proj.backend).toBe("webgl2")
-      expect(proj.graphNodes).toHaveLength(3)
-      expect(proj.graphEdges).toHaveLength(2)
+      expect(proj.graphNodes).toHaveLength(4)
+      expect(proj.graphNodes.some((n) => n.type === "output")).toBe(true)
+      expect(proj.graphEdges).toHaveLength(3)
       expect(proj.uniformValues.u_time).toBeDefined()
       expect(proj.uniformValues.u_resolution).toBeDefined()
     })
@@ -823,14 +827,14 @@ void main() { fragColor = u_lightColor * u_metallic; }`)
       const code = generateR3FExport("PlasmaOrb")
       for (const s of [
         "import * as THREE from 'three';",
-        "import { extend } from '@react-three/fiber';",
+        "import { extend, useFrame, useThree } from '@react-three/fiber';",
         "import { shaderMaterial } from '@react-three/drei';",
         "export const PlasmaOrbMaterial = shaderMaterial(",
         "extend({ PlasmaOrbMaterial });",
-        "export const StorybookPreview = () => (",
+        "export const StorybookPreview = () => {",
         "<mesh>",
         "<planeGeometry args={[2, 2]} />",
-        "<PlasmaOrbMaterial />",
+        "<PlasmaOrbMaterial ref={materialRef} />",
       ]) {
         expect(code).toContain(s)
       }

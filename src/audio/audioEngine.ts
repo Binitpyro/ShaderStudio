@@ -44,6 +44,7 @@ export class AudioEngine {
   private readonly historyLength = 30
   private beatPulse = 0
   private beatDecayRate = 0.88
+  private lastUpdateTimeMs: number | null = null
 
   public uniforms: AudioUniforms = {
     bass: 0,
@@ -163,8 +164,10 @@ export class AudioEngine {
     if (this.isPlaying) return
 
     if (this.sourceType === "mic") {
-      await this.startMicrophone()
-      this.isPlaying = true
+      const started = await this.startMicrophone()
+      if (!started) {
+        this.isPlaying = false
+      }
       return
     }
 
@@ -190,13 +193,14 @@ export class AudioEngine {
       this.stopSource()
     }
     this.isPlaying = false
+    this.lastUpdateTimeMs = null
   }
 
-  public togglePlay(): boolean {
+  public async togglePlay(): Promise<boolean> {
     if (this.isPlaying) {
       this.pause()
     } else {
-      this.play()
+      await this.play()
     }
     return this.isPlaying
   }
@@ -263,6 +267,10 @@ export class AudioEngine {
     return this.smoothing
   }
 
+  public hasCustomAudioFile(): boolean {
+    return this.customBuffer !== null
+  }
+
   public async loadCustomAudioFile(file: File | ArrayBuffer): Promise<boolean> {
     const ctx = this.getContext()
     if (!ctx) return false
@@ -285,10 +293,14 @@ export class AudioEngine {
   public async startMicrophone(): Promise<boolean> {
     const ctx = this.getContext()
     if (!ctx || typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      this.isPlaying = false
       return false
     }
 
     try {
+      if (ctx.state === "suspended") {
+        await ctx.resume()
+      }
       this.stopMicrophone()
       this.stopSource()
 
@@ -299,10 +311,13 @@ export class AudioEngine {
       // Connect to analyser but NOT to ctx.destination to prevent feedback loops!
       micSource.connect(this.analyser!)
       this.sourceNode = micSource
+      this.sourceType = "mic"
+      this.isPlaying = true
       return true
     } catch (err) {
       console.warn("Microphone access denied or unavailable:", err)
       this.sourceType = "builtin"
+      this.isPlaying = false
       return false
     }
   }
@@ -320,7 +335,18 @@ export class AudioEngine {
    * Updates frequency and time domain data, extracts frequency bands,
    * calculates spectral flux beat detection, and packs the 512x2 GPU texture.
    */
-  public update(): { textureBuffer: Uint8Array; uniforms: AudioUniforms } {
+  public update(deltaSeconds?: number): { textureBuffer: Uint8Array; uniforms: AudioUniforms } {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now()
+    let dt: number
+    if (typeof deltaSeconds === "number" && Number.isFinite(deltaSeconds)) {
+      dt = Math.max(0, Math.min(0.25, deltaSeconds))
+    } else if (this.lastUpdateTimeMs === null) {
+      dt = 1 / 60
+    } else {
+      dt = Math.max(0, Math.min(0.25, (now - this.lastUpdateTimeMs) / 1000))
+    }
+    this.lastUpdateTimeMs = now
+
     if (this.analyser && this.isPlaying) {
       this.analyser.getByteFrequencyData(this.freqData)
       this.analyser.getByteTimeDomainData(this.timeData)
@@ -337,21 +363,27 @@ export class AudioEngine {
     this.textureBuffer.set(this.timeData, 512)
 
     // 2. Frequency Band Integration
-    // Valid FFT bins: 256 for fftSize=512 (binWidth ~86.1Hz at 44.1kHz)
-    // Bass: bins 1..8 (~86Hz - 688Hz)
-    // Mid: bins 9..64 (~775Hz - 5.5kHz)
-    // Treble: bins 65..220 (~5.6kHz - 18.9kHz)
+    // Valid FFT bins: 512 for fftSize=1024 (binWidth ~43.1Hz at 44.1kHz)
+    // Bass: bins 1..16 (~43Hz - 689Hz)
+    // Mid: bins 17..128 (~732Hz - 5.5kHz)
+    // Treble: bins 129..440 (~5.6kHz - 18.9kHz)
+    const bassStart = 1
+    const bassEnd = 16
     let bassSum = 0
-    for (let i = 1; i <= 8; i++) bassSum += this.freqData[i]
-    const rawBass = (bassSum / (8 * 255)) * this.gainMultiplier
+    for (let i = bassStart; i <= bassEnd; i++) bassSum += this.freqData[i]
+    const rawBass = (bassSum / ((bassEnd - bassStart + 1) * 255)) * this.gainMultiplier
 
+    const midStart = 17
+    const midEnd = 128
     let midSum = 0
-    for (let i = 9; i <= 64; i++) midSum += this.freqData[i]
-    const rawMid = (midSum / ((64 - 9 + 1) * 255)) * this.gainMultiplier
+    for (let i = midStart; i <= midEnd; i++) midSum += this.freqData[i]
+    const rawMid = (midSum / ((midEnd - midStart + 1) * 255)) * this.gainMultiplier
 
+    const trebleStart = 129
+    const trebleEnd = 440
     let trebleSum = 0
-    for (let i = 65; i <= 220; i++) trebleSum += this.freqData[i]
-    const rawTreble = (trebleSum / ((220 - 65 + 1) * 255)) * this.gainMultiplier * 3.2
+    for (let i = trebleStart; i <= trebleEnd; i++) trebleSum += this.freqData[i]
+    const rawTreble = (trebleSum / ((trebleEnd - trebleStart + 1) * 255)) * this.gainMultiplier * 3.2
 
     // Overall RMS level from time-domain PCM
     let levelSum = 0
@@ -378,7 +410,8 @@ export class AudioEngine {
     if (delta > threshold && delta > 0.08 && this.beatPulse < 0.25) {
       this.beatPulse = 1.0
     } else {
-      this.beatPulse *= this.beatDecayRate
+      // Delta-time invariant decay normalized to 60 FPS
+      this.beatPulse *= Math.pow(this.beatDecayRate, dt * 60)
       if (this.beatPulse < 0.01) this.beatPulse = 0
     }
 
@@ -408,6 +441,7 @@ export class AudioEngine {
     this.builtinBuffer = null
     this.customBuffer = null
     this.isPlaying = false
+    this.lastUpdateTimeMs = null
   }
 }
 

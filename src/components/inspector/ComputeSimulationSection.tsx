@@ -1,4 +1,5 @@
 import { useState } from "react"
+import type { ComputeNodeData, ComputeStep } from "@/core/graphCompiler"
 import { useProjectStore } from "@/stores/projectStore"
 import { getLoadedWebgpuAdapter } from "@/adapters/activeAdapter"
 import { Switch } from "@/components/ui/switch"
@@ -7,14 +8,104 @@ import { Field } from "@/components/ui/panel"
 import { NumericField } from "@/components/ui/numeric-field"
 import { RotateCcw } from "lucide-react"
 
+const DEFAULT_COMPUTE_PARAMS = {
+  speed: 1.0,
+  damping: 0.98,
+  strength: 1.0,
+  noiseScale: 1.0,
+  pointSize: 4.0,
+  blendMode: 1.0,
+}
+
+type ComputeParamKey = keyof typeof DEFAULT_COMPUTE_PARAMS
+
+function readNumericParams(raw?: Record<string, number | number[]>): Partial<Record<ComputeParamKey, number>> {
+  if (!raw) return {}
+  const out: Partial<Record<ComputeParamKey, number>> = {}
+  for (const key of Object.keys(DEFAULT_COMPUTE_PARAMS) as ComputeParamKey[]) {
+    const val = raw[key]
+    if (typeof val === "number" && Number.isFinite(val)) out[key] = val
+  }
+  return out
+}
+
 export function ComputeSimulationSection() {
   const activeBackend = useProjectStore((s) => s.activeBackend)
   const setActiveBackend = useProjectStore((s) => s.setActiveBackend)
+  const graphNodes = useProjectStore((s) => s._graphNodes)
+  const selectedNodeId = useProjectStore((s) => s.selectedNodeId)
+  const renderQueue = useProjectStore((s) => s.renderQueue)
 
-  const [params, setParams] = useState({ speed: 1.0, damping: 0.98, strength: 1.0, noiseScale: 1.0, pointSize: 4.0, blendMode: 1.0 })
+  const [fallbackParams, setFallbackParams] = useState(() => ({ ...DEFAULT_COMPUTE_PARAMS }))
 
-  const updateParam = (name: string, val: number) => {
-    setParams((prev) => ({ ...prev, [name]: val }))
+  const computeNodes = graphNodes.filter((n) => n.data?.type === "compute")
+  const targetComputeNode =
+    (selectedNodeId ? computeNodes.find((n) => n.id === selectedNodeId) : undefined) ??
+    computeNodes[0] ??
+    null
+  const computeStep = renderQueue
+    ? (targetComputeNode
+        ? renderQueue.find((s): s is ComputeStep => s.type === "compute" && s.id === targetComputeNode.id)
+        : renderQueue.find((s): s is ComputeStep => s.type === "compute")) ?? null
+    : null
+
+  const hasStoreTarget = Boolean(targetComputeNode || computeStep)
+  const params = hasStoreTarget
+    ? {
+        ...DEFAULT_COMPUTE_PARAMS,
+        ...readNumericParams(computeStep?.params),
+        ...readNumericParams((targetComputeNode?.data as { params?: Record<string, number | number[]> } | undefined)?.params),
+      }
+    : fallbackParams
+
+  const updateParam = (name: ComputeParamKey, val: number) => {
+    if (!Number.isFinite(val)) return
+    const state = useProjectStore.getState()
+    const nodes = state._graphNodes
+    const activeNode =
+      (state.selectedNodeId
+        ? nodes.find((n) => n.id === state.selectedNodeId && n.data?.type === "compute")
+        : undefined) ??
+      nodes.find((n) => n.data?.type === "compute") ??
+      null
+
+    if (activeNode) {
+      state.setGraphNodes(
+        nodes.map((node) => {
+          if (node.id !== activeNode.id || node.data?.type !== "compute") return node
+          const computeData = node.data as ComputeNodeData
+          return {
+            ...node,
+            data: {
+              ...computeData,
+              params: { ...(computeData.params ?? {}), [name]: val },
+            },
+          }
+        }),
+      )
+    }
+
+    if (state.renderQueue) {
+      const targetStepId = activeNode?.id
+      let updatedStep = false
+      const nextQueue = state.renderQueue.map((step) => {
+        if (step.type !== "compute") return step
+        if (targetStepId ? step.id !== targetStepId : updatedStep) return step
+        updatedStep = true
+        return {
+          ...step,
+          params: { ...(step.params ?? {}), [name]: val },
+        }
+      })
+      if (updatedStep) {
+        state.setRenderQueue(nextQueue)
+      }
+    }
+
+    if (!activeNode && !state.renderQueue?.some((s) => s.type === "compute")) {
+      setFallbackParams((prev) => ({ ...prev, [name]: val }))
+    }
+
     getLoadedWebgpuAdapter()?.updateComputeUniform?.(name, val)
   }
 

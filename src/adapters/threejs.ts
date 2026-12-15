@@ -1,3 +1,4 @@
+import { CAMERA_POS_NAMES, VIEW_MATRIX_NAMES, PROJ_MATRIX_NAMES } from "./cameraUniformNames"
 import * as THREE from "three"
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js"
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js"
@@ -27,10 +28,11 @@ import { useProjectStore } from "@/stores/projectStore"
 import { parseGlslUniforms } from "@/parsers/glslUniforms"
 import type { PostProcessPassType } from "@/core/postProcessChain"
 import { customModelRegistry } from "@/core/customModelRegistry"
-import { generateEnvironmentCanvas, ENVIRONMENT_PRESETS } from "@/core/environmentGenerator"
+import { ENVIRONMENT_PRESETS, generateEnvironmentCanvas } from "@/core/environmentGenerator"
 import { renderCoordinator } from "@/core/renderCoordinator"
 import { performanceTelemetry } from "@/core/performanceTelemetry"
 import { DEFAULT_RENDER_SETTINGS } from "@/stores/renderSettingsStore"
+import { useViewportModeStore } from "@/stores/viewportModeStore"
 import type { Pass } from "three/examples/jsm/postprocessing/Pass.js"
 
 /**
@@ -67,6 +69,8 @@ export class ThreeJSAdapter implements RenderAdapter {
   private camera: THREE.PerspectiveCamera | null = null
   private currentEnvTexture: THREE.Texture | null = null
   private currentEnvPreset: string | null = null
+  private lastCustomTextureSrc?: string
+  private lastQueue: RenderQueue | null = null
   private mesh: THREE.Mesh | null = null
   private material: THREE.ShaderMaterial | null = null
   private animationId: number | null = null
@@ -155,6 +159,7 @@ export class ThreeJSAdapter implements RenderAdapter {
   // W4 fidelity layer
   private postSteps: Array<{ id: string; pass: PostProcessPassType; customSource?: string; uniforms: Record<string, number | number[]> }> = []
   private fxModules: FxModules = {}
+  private fxInflight = new Set<FxName>()
   private fxLoading: Promise<void> = Promise.resolve()
   private settingsKeys: Record<string, string> = {}
   private renderSettings: RenderSettings = DEFAULT_RENDER_SETTINGS
@@ -191,9 +196,22 @@ export class ThreeJSAdapter implements RenderAdapter {
     return result
   }
 
+  // THREE.ShaderMaterial injects `position`, `normal`, and `uv` attributes automatically in GLSL3.
   private defaultVertexShader = `
-    varying vec3 vNormal;
-    void main() { vNormal = normal; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+    out vec3 v_world_pos;
+    out vec3 v_normal;
+    out vec2 v_uv;
+    out vec3 vNormal;
+    out vec2 vUv;
+    void main() {
+      vec4 worldPos = modelMatrix * vec4(position, 1.0);
+      v_world_pos = worldPos.xyz;
+      v_normal = length(normal) > 0.0 ? normalize(mat3(modelMatrix) * normal) : vec3(0.0, 1.0, 0.0);
+      v_uv = uv;
+      vNormal = normal;
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
   `
   private defaultFragmentShader = `
     uniform vec3 u_color;
@@ -201,8 +219,79 @@ export class ThreeJSAdapter implements RenderAdapter {
     void main() { gl_FragColor = vec4(u_color, 1.0); }
   `
 
+  private handleContextLost = (e: Event) => {
+    if (typeof (e as any)?.preventDefault === "function") e.preventDefault()
+    if (this.animationId !== null) {
+      cancelAnimationFrame(this.animationId)
+      this.animationId = null
+    }
+    this.initialized = false
+    this.session++
+    this.envGeneration++
+    this.fxInflight.clear()
+    useProjectStore.getState().setDeviceLost(true)
+    useProjectStore.getState().setLastCompileError("WebGL2 context lost")
+  }
+
+  private handleContextRestored = () => {
+    if (!this.renderer || !this.canvas) return
+    useProjectStore.getState().setDeviceLost(false)
+    useProjectStore.getState().setLastCompileError(null)
+    this.initialized = true
+
+    for (const tex of this.loadedTextures.values()) tex.dispose()
+    this.loadedTextures.clear()
+    this.loadingTextures.clear()
+    if (this.defaultTexture) {
+      this.defaultTexture.dispose()
+      this.defaultTexture = null
+    }
+    this.createDefaultTexture()
+    for (const m of this.previewMaterials.values()) m.dispose()
+    this.previewMaterials.clear()
+    for (const p of this.previewTexs.values()) p.tex.dispose()
+    this.previewTexs.clear(); this.previewTexLoading.clear(); this.previewTexFailed.clear()
+
+    if (this.material) this.material.needsUpdate = true
+    const shaderSource = useProjectStore.getState().shaderSource
+    if (shaderSource && shaderSource.trim()) {
+      this.recompileShader(shaderSource)
+    }
+    this.disposePostChain()
+    if (this.lastQueue) {
+      this.setRenderQueue(this.lastQueue)
+    } else if (this.fxActive()) {
+      this.loadFx()
+    }
+    this.currentEnvPreset = null
+    this.lastCustomTextureSrc = undefined
+    const envSettings = useProjectStore.getState().environmentSettings
+    if (envSettings) this.updateEnvironment(envSettings)
+    if (this.state.pipelineMode === "deferred") {
+      this.initGBuffer(this.canvas.width || 800, this.canvas.height || 600)
+    }
+    if (!this.isExternalLoopDriven && this.animationId === null) {
+      this.startRenderLoop()
+    }
+    renderCoordinator.requestRender()
+  }
+
   async mount(canvas: HTMLCanvasElement): Promise<boolean> {
+    if (this.canvas && typeof this.canvas.removeEventListener === "function") {
+      this.canvas.removeEventListener("webglcontextlost", this.handleContextLost)
+      this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored)
+    }
+    if (this.initialized) {
+      this.session++
+      this.fxModules = {}
+      this.fxInflight.clear()
+      this.disposePostChain()
+    }
     this.canvas = canvas
+    if (typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("webglcontextlost", this.handleContextLost)
+      canvas.addEventListener("webglcontextrestored", this.handleContextRestored)
+    }
     try {
       this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false })
       this.renderer.setPixelRatio(window.devicePixelRatio || 1)
@@ -210,7 +299,7 @@ export class ThreeJSAdapter implements RenderAdapter {
       if (this.renderer.info) this.renderer.info.autoReset = false
       this.renderer.setClearColor(new THREE.Color(0.08, 0.08, 0.1), 1)
       this.scene = new THREE.Scene()
-      const aspect = canvas.clientWidth / canvas.clientHeight
+      const aspect = canvas.clientWidth / (canvas.clientHeight || 1) || 1
       this.camera = new THREE.PerspectiveCamera(45, aspect, 0.1, 100)
       this.camera.position.set(0, 2, 4); this.camera.lookAt(0, 0, 0)
       this.createDefaultTexture()
@@ -423,13 +512,13 @@ export class ThreeJSAdapter implements RenderAdapter {
   }
 
   setRenderQueue(queue: RenderQueue | null) {
-    if (!queue || queue.length === 0) return
+    this.lastQueue = queue && queue.length > 0 ? queue : null
     this.hasPostProcess = false
     this.textureBindings = {}
     const keepTextures = new Set<string>()
     const ppSteps: Array<{ id: string; pass: PostProcessPassType; customSource?: string; uniforms: Record<string, number | number[]> }> = []
 
-    for (const step of queue) {
+    for (const step of queue ?? []) {
       if (step.type === "mesh") {
         this.createMesh(step.geometry as GeometryKey)
       } else if (step.type === "texture") {
@@ -1077,6 +1166,17 @@ export class ThreeJSAdapter implements RenderAdapter {
 
   recompileShader(source: string) {
     if (!this.material || !this.initialized) return
+    if (!source || !source.trim()) {
+      if (this.mesh) {
+        this.mesh.visible = false
+      }
+      useProjectStore.getState().setLastCompileError(null)
+      renderCoordinator.requestRender()
+      return
+    }
+    if (this.mesh) {
+      this.mesh.visible = true
+    }
     try {
       const customVert = useProjectStore.getState().vertexShaderSource
       const vertexShader = customVert || this.defaultVertexShader
@@ -1127,6 +1227,35 @@ export class ThreeJSAdapter implements RenderAdapter {
     }
 
     this.material.uniformsNeedUpdate = true
+  }
+
+  resetUniformCache() {
+    this.cachedUniformValues.clear()
+  }
+
+  private bindCameraUniforms(uniforms: Record<string, { value: any }>, cam: THREE.Camera) {
+    cam.updateMatrixWorld()
+    for (const k of CAMERA_POS_NAMES) {
+      const slot = uniforms[k]
+      if (slot) {
+        if (slot.value instanceof THREE.Vector3) slot.value.copy(cam.position)
+        else slot.value = cam.position.clone()
+      }
+    }
+    for (const k of VIEW_MATRIX_NAMES) {
+      const slot = uniforms[k]
+      if (slot) {
+        if (slot.value instanceof THREE.Matrix4) slot.value.copy(cam.matrixWorldInverse)
+        else slot.value = cam.matrixWorldInverse.clone()
+      }
+    }
+    for (const k of PROJ_MATRIX_NAMES) {
+      const slot = uniforms[k]
+      if (slot) {
+        if (slot.value instanceof THREE.Matrix4) slot.value.copy(cam.projectionMatrix)
+        else slot.value = cam.projectionMatrix.clone()
+      }
+    }
   }
 
   /** Copies a non-texture UniformValue into a three uniform slot, reusing the slot's vector/matrix instance. */
@@ -1241,6 +1370,12 @@ export class ThreeJSAdapter implements RenderAdapter {
     this.renderer.info?.reset()
     if (this.sky) this.sky.visible = this.skyActive && !this.scene.background
 
+    const vp = useViewportModeStore.getState()
+    const eye = vp.getCameraPosition()
+    const tgt = vp.target
+    this.camera.position.set(eye[0], eye[1], eye[2])
+    this.camera.lookAt(tgt[0], tgt[1], tgt[2])
+
     if (this.material) {
       const timeUniform = this.material.uniforms["u_time"] || this.material.uniforms["time"]
       if (timeUniform) {
@@ -1248,6 +1383,7 @@ export class ThreeJSAdapter implements RenderAdapter {
       }
       const resUniform = this.material.uniforms["u_resolution"] || this.material.uniforms["resolution"]
       if (resUniform?.value?.set && this.canvas) resUniform.value.set(this.canvas.width, this.canvas.height)
+      this.bindCameraUniforms(this.material.uniforms, this.camera)
     }
 
     // TAA Halton subpixel jitter
@@ -1329,8 +1465,11 @@ export class ThreeJSAdapter implements RenderAdapter {
     this.renderer.toneMappingExposure = Math.max(0.1, settings.exposure)
 
     // Generate or update environment texture if preset changed
-    if (this.currentEnvPreset !== settings.preset || !this.currentEnvTexture) {
+    const isCustom = settings.preset === "custom"
+    const customSrcChanged = isCustom && settings.customTextureSrc !== this.lastCustomTextureSrc
+    if (this.currentEnvPreset !== settings.preset || !this.currentEnvTexture || customSrcChanged) {
       this.currentEnvPreset = settings.preset
+      this.lastCustomTextureSrc = isCustom ? settings.customTextureSrc : undefined
       const gen = ++this.envGeneration
       // Async loads apply only if no newer preset (or dispose) happened; otherwise the texture is freed.
       const adopt = (tex: THREE.Texture) => {
@@ -1341,28 +1480,30 @@ export class ThreeJSAdapter implements RenderAdapter {
         this.applyEnvToScene(settings)
         renderCoordinator.requestRender()
       }
+      const fallbackProcedural = () => {
+        if (gen !== this.envGeneration || !this.scene) return
+        const canvas = generateEnvironmentCanvas(settings.preset)
+        if (!canvas) return
+        const tex = new THREE.CanvasTexture(canvas)
+        tex.needsUpdate = true
+        adopt(tex)
+      }
       if (this.currentEnvTexture) {
         this.currentEnvTexture.dispose()
         this.currentEnvTexture = null
       }
 
-      if (settings.preset === "custom" && settings.customTextureSrc) {
+      if (isCustom && settings.customTextureSrc) {
         const loader = new THREE.TextureLoader()
-        loader.load(settings.customTextureSrc, adopt)
-        return
+        loader.load(settings.customTextureSrc, adopt, undefined, fallbackProcedural)
       } else {
         const presetMeta = ENVIRONMENT_PRESETS.find((p) => p.id === settings.preset)
         const imgSrc = presetMeta?.imageSrc
         if (imgSrc && typeof window !== "undefined") {
           const loader = new THREE.TextureLoader()
-          loader.load(imgSrc, adopt, undefined, () => {})
-        }
-        const canvas = generateEnvironmentCanvas(settings.preset)
-        if (canvas) {
-          const tex = new THREE.CanvasTexture(canvas)
-          tex.mapping = THREE.EquirectangularReflectionMapping
-          tex.needsUpdate = true
-          this.currentEnvTexture = tex
+          loader.load(imgSrc, adopt, undefined, fallbackProcedural)
+        } else {
+          fallbackProcedural()
         }
       }
     }
@@ -1680,7 +1821,8 @@ export class ThreeJSAdapter implements RenderAdapter {
   setPostProcessEnabled(
     pass: "fxaa" | "taa" | "dof" | "ssao" | "ssr",
     enabled: boolean,
-    params?: any
+    params?: any,
+    sync = true
   ) {
     if (this.state.postProcessState[pass]) {
       this.state.postProcessState[pass].enabled = enabled
@@ -1688,34 +1830,57 @@ export class ThreeJSAdapter implements RenderAdapter {
         Object.assign(this.state.postProcessState[pass], params)
       }
     }
+    if (pass === "fxaa") {
+      if (enabled) this.antiAliasingMode = "fxaa"
+      else if (this.antiAliasingMode === "fxaa") this.antiAliasingMode = "none"
+      this.renderSettings = { ...this.renderSettings, antiAliasing: this.antiAliasingMode }
+    } else if (pass === "taa") {
+      if (enabled) this.antiAliasingMode = "taa"
+      else if (this.antiAliasingMode === "taa") this.antiAliasingMode = "none"
+      this.renderSettings = { ...this.renderSettings, antiAliasing: this.antiAliasingMode }
+    } else if (pass === "ssr" || pass === "dof" || pass === "ssao") {
+      this.renderSettings = {
+        ...this.renderSettings,
+        [pass]: { ...this.renderSettings[pass], enabled, ...(params || {}) },
+      }
+    }
+    if (sync && this.initialized && this.renderer) this.loadFx()
   }
 
-  updateSSRSettings(settings: Partial<SSRSettings>) {
+  updateSSRSettings(settings: Partial<SSRSettings>, sync = true) {
     if (settings.enabled !== undefined) this.state.postProcessState.ssr.enabled = settings.enabled
     if (settings.maxSteps !== undefined) this.state.postProcessState.ssr.maxSteps = settings.maxSteps
     if (settings.thickness !== undefined) this.state.postProcessState.ssr.thickness = settings.thickness
     if (settings.falloff !== undefined) this.state.postProcessState.ssr.falloff = settings.falloff
     if (settings.iblBlend !== undefined) this.state.postProcessState.ssr.iblBlend = settings.iblBlend
+    this.renderSettings = { ...this.renderSettings, ssr: { ...this.renderSettings.ssr, ...settings } }
+    if (sync && this.initialized && this.renderer) this.loadFx()
   }
 
-  updateDoFSettings(settings: Partial<DoFSettings>) {
+  updateDoFSettings(settings: Partial<DoFSettings>, sync = true) {
     if (settings.enabled !== undefined) this.state.postProcessState.dof.enabled = settings.enabled
     if (settings.focalDistance !== undefined) this.state.postProcessState.dof.focalDistance = settings.focalDistance
     if (settings.aperture !== undefined) this.state.postProcessState.dof.aperture = settings.aperture
     if (settings.bokehShape !== undefined) this.state.postProcessState.dof.bokehShape = settings.bokehShape
+    this.renderSettings = { ...this.renderSettings, dof: { ...this.renderSettings.dof, ...settings } }
+    if (sync && this.initialized && this.renderer) this.loadFx()
   }
 
-  updateSSAOSettings(settings: Partial<SSAOSettings>) {
+  updateSSAOSettings(settings: Partial<SSAOSettings>, sync = true) {
     if (settings.enabled !== undefined) this.state.postProcessState.ssao.enabled = settings.enabled
     if (settings.radius !== undefined) this.state.postProcessState.ssao.radius = settings.radius
     if (settings.intensity !== undefined) this.state.postProcessState.ssao.intensity = settings.intensity
     if (settings.sampleCount !== undefined) this.state.postProcessState.ssao.sampleCount = settings.sampleCount
+    this.renderSettings = { ...this.renderSettings, ssao: { ...this.renderSettings.ssao, ...settings } }
+    if (sync && this.initialized && this.renderer) this.loadFx()
   }
 
-  setAntiAliasingMode(mode: AntiAliasingMode) {
+  setAntiAliasingMode(mode: AntiAliasingMode, sync = true) {
     this.antiAliasingMode = mode
     this.state.postProcessState.fxaa.enabled = (mode === "fxaa")
     this.state.postProcessState.taa.enabled = (mode === "taa")
+    this.renderSettings = { ...this.renderSettings, antiAliasing: mode }
+    if (sync && this.initialized && this.renderer) this.loadFx()
   }
 
   getAntiAliasingMode(): AntiAliasingMode {
@@ -1774,10 +1939,10 @@ export class ThreeJSAdapter implements RenderAdapter {
     for (const n of ["ssao", "ssr", "dof"] as const) rebuild = diff(n, settings[n]) || rebuild
     rebuild = diff("aa", settings.antiAliasing) || rebuild
     if (rebuild) {
-      this.updateSSAOSettings(settings.ssao)
-      this.updateSSRSettings(settings.ssr)
-      this.updateDoFSettings(settings.dof)
-      this.setAntiAliasingMode(settings.antiAliasing)
+      this.updateSSAOSettings(settings.ssao, false)
+      this.updateSSRSettings(settings.ssr, false)
+      this.updateDoFSettings(settings.dof, false)
+      this.setAntiAliasingMode(settings.antiAliasing, false)
       this.loadFx()
     }
     if (changed) renderCoordinator.requestRender()
@@ -1792,18 +1957,28 @@ export class ThreeJSAdapter implements RenderAdapter {
     if (s.dof.enabled) need.push("dof")
     if (s.antiAliasing === "taa") need.push("taa")
     if (s.antiAliasing === "fxaa") need.push("fxaa")
-    const missing = need.filter((n) => !this.fxModules[n])
+    const missing = need.filter((n) => !this.fxModules[n] && !this.fxInflight.has(n))
     this.syncChain() // disposes passes that were disabled right away
     if (!missing.length) return
     const session = this.session
+    for (const n of missing) this.fxInflight.add(n)
     this.trackLoad(
-      Promise.all(missing.map(async (n) => { (this.fxModules as Record<string, unknown>)[n] = await FX_LOADERS[n]() }))
+      Promise.all(missing.map(async (n) => {
+        try {
+          const mod = await FX_LOADERS[n]()
+          if (session === this.session) (this.fxModules as Record<string, unknown>)[n] = mod
+        } finally {
+          if (session === this.session) this.fxInflight.delete(n)
+        }
+      }))
         .then(() => {
           if (session !== this.session || !this.renderer) return
           this.syncChain()
           renderCoordinator.requestRender()
         })
-        .catch((e) => useProjectStore.getState().setLastCompileError(`Three.js effect load failed: ${e instanceof Error ? e.message : String(e)}`)),
+        .catch((e) => {
+          if (session === this.session) useProjectStore.getState().setLastCompileError(`Three.js effect load failed: ${e instanceof Error ? e.message : String(e)}`)
+        }),
     )
   }
 
@@ -2085,8 +2260,14 @@ export class ThreeJSAdapter implements RenderAdapter {
     const mesh = this.previewMesh!, cam = this.previewCamera!
     mesh.geometry = this.mesh.geometry
     mesh.material = mat
+    const vp = useViewportModeStore.getState()
+    const eye = vp.getCameraPosition()
+    const tgt = vp.target
+    cam.position.set(eye[0], eye[1], eye[2])
+    cam.lookAt(tgt[0], tgt[1], tgt[2])
     cam.aspect = w / h
     cam.updateProjectionMatrix()
+    this.bindCameraUniforms(mat.uniforms, cam)
     const res = mat.uniforms["u_resolution"]?.value
     if (res instanceof THREE.Vector2) res.set(w, h)
     // Caller-supplied values (store values incl. time) replace the defaults the material was created with.
@@ -2139,6 +2320,11 @@ export class ThreeJSAdapter implements RenderAdapter {
     this.session++
     this.envGeneration++
     this.loadingTextures.clear()
+    this.fxInflight.clear()
+    if (this.canvas && typeof this.canvas.removeEventListener === "function") {
+      this.canvas.removeEventListener("webglcontextlost", this.handleContextLost)
+      this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored)
+    }
     if (this.animationId) { cancelAnimationFrame(this.animationId); this.animationId = null }
     this.isExternalLoopDriven = false
     if (this.mesh) {
@@ -2173,6 +2359,8 @@ export class ThreeJSAdapter implements RenderAdapter {
       this.currentEnvTexture = null
     }
     this.currentEnvPreset = null
+    this.lastCustomTextureSrc = undefined
+    this.lastQueue = null
     this.textureBindings = {}
     if (this.unsubscribeCustomModel) {
       this.unsubscribeCustomModel()
@@ -2187,7 +2375,7 @@ export class ThreeJSAdapter implements RenderAdapter {
     this.previewTarget = null
     this.previewScene = null; this.previewMesh = null; this.previewCamera = null
     this.shadowCatcher = null; this.sky = null; this.skyActive = false
-    this.fxLoading = Promise.resolve(); this.settingsKeys = {}; this.settingsPending = false
+    this.fxModules = {}; this.fxLoading = Promise.resolve(); this.settingsKeys = {}; this.settingsPending = false
     this.renderSettings = DEFAULT_RENDER_SETTINGS
     if (this.deferredLightingMaterial) {
       this.deferredLightingMaterial.dispose()
@@ -2204,7 +2392,7 @@ export class ThreeJSAdapter implements RenderAdapter {
     this.directionalLight = null
     this.pointLight = null
     this.renderer = null; this.scene = null; this.camera = null; this.mesh = null; this.material = null; this.initialized = false; this.canvas = null
-    this.cachedUniformValues.clear()
+    this.resetUniformCache()
   }
 }
 

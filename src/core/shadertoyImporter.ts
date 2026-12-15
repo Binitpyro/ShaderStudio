@@ -1,4 +1,5 @@
 import type { ProjectData } from "@/stores/projectStore"
+import { collectIdentifiers, rewriteIdentifiers } from "./r3fExporter"
 
 export interface ShadertoyImportResult {
   convertedSource: string
@@ -38,20 +39,17 @@ export function importShadertoy(code: string): ShadertoyImportResult {
     iFrame: "u_frame",
   }
 
-  // Detect channels used (iChannel0, iChannel1, iChannel2, iChannel3)
+  // Detect channels actually referenced as code identifiers (ignores comments/strings)
+  const usedIds = collectIdentifiers(code)
   const channels: number[] = []
   for (let c = 0; c < 4; c++) {
-    if (code.includes(`iChannel${c}`)) {
+    if (usedIds.has(`iChannel${c}`)) {
       channels.push(c)
     }
   }
 
-  let converted = code
-  for (const [shadertoy, studio] of Object.entries(mappedUniforms)) {
-    // Replace whole identifiers where possible
-    const regex = new RegExp(`\\b${shadertoy}\\b`, "g")
-    converted = converted.replace(regex, studio)
-  }
+  // Rewrite whole Shadertoy identifiers without corrupting comments, strings, or member fields
+  const converted = rewriteIdentifiers(code, mappedUniforms)
 
   // Generate channel sampler declarations if any channels exist
   const channelDeclarations = channels
@@ -65,7 +63,7 @@ export function importShadertoy(code: string): ShadertoyImportResult {
     "uniform float u_time;",
     "uniform float u_delta;",
     "uniform int u_frame;",
-    "uniform vec2 u_resolution;",
+    "uniform vec3 u_resolution;",
     "uniform vec4 u_mouse;",
   ]
 
@@ -99,10 +97,21 @@ export async function importShadertoyFromUrl(urlOrId: string): Promise<string> {
     throw new Error("Invalid Shadertoy URL or ID.")
   }
 
+  const url = `https://www.shadertoy.com/api/v1/shaders/${shaderId}?key=none`
+  const init: RequestInit = { headers: { Accept: "application/json" } }
+
+  let res: Response
   try {
-    const res = await fetch(`https://www.shadertoy.com/api/v1/shaders/${shaderId}?key=none`, {
-      headers: { Accept: "application/json" },
-    })
+    let fetchFn: (u: string, i?: RequestInit) => Promise<Response> = fetch
+    try {
+      const mod = await import("./ai/providers")
+      if (typeof mod?.safeFetch === "function") {
+        fetchFn = (u, i) => mod.safeFetch(u, i, true)
+      }
+    } catch {
+      // Fallback to global fetch in standalone Node contexts where Vite/WGSL ?raw imports are unavailable
+    }
+    res = await fetchFn(url, init)
     if (!res.ok) {
       throw new Error(`Shadertoy API returned status ${res.status}`)
     }
@@ -160,16 +169,23 @@ void main() {
         position: { x: 100, y: 300 },
         data: { type: "time" },
       },
+      {
+        id: "out_1",
+        type: "output",
+        position: { x: 600, y: 150 },
+        data: { type: "output" },
+      },
     ],
     graphEdges: [
-      { id: "e1", source: "mesh_1", target: "mat_1", sourceHandle: "out", targetHandle: "in" },
-      { id: "e2", source: "time_1", target: "mat_1", sourceHandle: "out", targetHandle: "in" },
+      { id: "e1", source: "mesh_1", target: "mat_1", sourceHandle: null, targetHandle: "mesh" },
+      { id: "e2", source: "time_1", target: "mat_1", sourceHandle: null, targetHandle: null },
+      { id: "e3", source: "mat_1", target: "out_1", sourceHandle: null, targetHandle: null },
     ],
     uniformValues: {
       u_time: { type: "float", value: 0 },
       u_delta: { type: "float", value: 0.016 },
       u_frame: { type: "int", value: 0 },
-      u_resolution: { type: "vec2", value: [1920, 1080] },
+      u_resolution: { type: "vec3", value: [1920, 1080, 1] },
       u_mouse: { type: "vec4", value: [0, 0, 0, 0] },
     },
     graphUniforms: [],

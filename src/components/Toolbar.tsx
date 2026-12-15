@@ -10,8 +10,6 @@ import { cn } from "@/lib/utils"
 import { useHistoryStore, undo, redo } from "@/stores/history"
 import { Play, Pause, RotateCcw, Sparkles, Download, LayoutTemplate, Sun, Moon, PanelLeft, PanelRight, Undo2, Redo2 } from "lucide-react"
 
-/** Focus inside these owns the Space key (code editor, node-graph canvas which opens its palette on Space). */
-const SPACE_IGNORE_SELECTOR = ".monaco-editor, .react-flow, [data-node-graph], [data-space-passthrough]"
 /** Monaco binds Ctrl+I (suggest); leave Ctrl+I / Ctrl+J to it while the editor has focus. */
 const EDITOR_SELECTOR = ".monaco-editor"
 
@@ -22,6 +20,7 @@ const BACKEND_OPTIONS: { value: BackendType; label: string }[] = [
 ]
 
 const RESOLUTION_OPTIONS = [
+  { value: "auto", label: "Auto" },
   { value: "0.5", label: <span className="num">0.5x</span> },
   { value: "1", label: <span className="num">1x</span> },
   { value: "2", label: <span className="num">2x</span> },
@@ -29,12 +28,9 @@ const RESOLUTION_OPTIONS = [
 ]
 
 /**
- * Global shortcuts: Space play/pause (never in inputs, the code editor or the graph canvas),
- * Ctrl/Cmd+B sidebar, Ctrl/Cmd+J console, Ctrl/Cmd+I inspector (the last two yield to Monaco).
+ * Global shortcuts: Ctrl/Cmd+B sidebar, Ctrl/Cmd+J console, Ctrl/Cmd+I inspector (the last two yield to Monaco).
  */
 function useShellShortcuts() {
-  const togglePlay = useTransportStore((state) => state.togglePlay)
-
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
@@ -59,20 +55,10 @@ function useShellShortcuts() {
         }
         return
       }
-
-      if (e.code === "Space") {
-        if (!target || e.repeat) return
-        const tagName = target.tagName.toLowerCase()
-        if (tagName === "input" || tagName === "textarea" || tagName === "select" || target.isContentEditable || target.closest(SPACE_IGNORE_SELECTOR)) {
-          return
-        }
-        e.preventDefault()
-        togglePlay()
-      }
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [togglePlay])
+  }, [])
 }
 
 // Compact FPS readout, throttled; shows "Paused" instead of a stale number while stopped.
@@ -180,7 +166,7 @@ const ResolutionScaleSelector = memo(function ResolutionScaleSelector() {
       <Segmented
         aria-label="Resolution"
         value={String(resolutionScale)}
-        onValueChange={(v) => setResolutionScale((v === "native" ? "native" : Number(v)) as ResolutionScale)}
+        onValueChange={(v) => setResolutionScale((v === "native" || v === "auto" ? v : Number(v)) as ResolutionScale)}
         options={RESOLUTION_OPTIONS}
       />
     </div>

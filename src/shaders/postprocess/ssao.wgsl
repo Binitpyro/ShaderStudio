@@ -39,16 +39,17 @@ fn ign(screenPos: vec2<f32>) -> f32 {
 
 @fragment
 fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
-  let baseColor = textureSample(u_texture, u_sampler, texCoord);
-  let depth = textureSample(u_depthTexture, u_sampler, texCoord).r;
+  let baseColor = textureSampleLevel(u_texture, u_sampler, texCoord, 0.0);
+  let depth = textureSampleLevel(u_depthTexture, u_sampler, texCoord, 0.0).r;
   if (depth >= 1.0) {
     return baseColor;
   }
 
-  let normalSample = textureSample(u_normalTexture, u_sampler, texCoord).xyz;
+  let normalSample = textureSampleLevel(u_normalTexture, u_sampler, texCoord, 0.0).xyz;
   let normal = normalize(normalSample * 2.0 - 1.0);
 
-  let noise = ign(texCoord * 1000.0);
+  let texDims = vec2<f32>(textureDimensions(u_texture));
+  let noise = ign(texCoord * texDims);
   let angle = noise * 6.2831853;
   let cosA = cos(angle);
   let sinA = sin(angle);
@@ -65,7 +66,7 @@ fn fragment_main(@location(0) texCoord: vec2<f32>) -> @location(0) vec4<f32> {
     let rotOffset = vec2<f32>(rawOffset.x * cosA - rawOffset.y * sinA, rawOffset.x * sinA + rawOffset.y * cosA);
     let sampleUV = clamp(texCoord + rotOffset, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let sampleDepth = textureSample(u_depthTexture, u_sampler, sampleUV).r;
+    let sampleDepth = textureSampleLevel(u_depthTexture, u_sampler, sampleUV, 0.0).r;
     let depthDiff = depth - sampleDepth;
     if (depthDiff > params.bias && depthDiff < radius * 4.0) {
       occlusion = occlusion + (1.0 - smoothstep(0.0, radius * 4.0, depthDiff));

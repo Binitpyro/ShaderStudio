@@ -5,67 +5,122 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST_MIN_STACK: "67108864"
 
 jobs:
   quality:
+    name: Typecheck, Tests, Cargo & Bundle Budget
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-      - name: Install Linux deps for src-tauri tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo crates and target artifacts
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             crates/shaderstudio_wasm
             src-tauri
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: cargo test --manifest-path crates/shaderstudio_wasm/Cargo.toml
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: npm run build
-      - name: Bundle budget (dist/ < 15 MB)
+
+      - name: Install Linux Tauri system libraries
         run: |
-          size=$(find dist -type f -printf '%s\n' | awk '{s+=$1} END {print s}')
-          echo "dist size: $size bytes"
-          test "$size" -lt 15728640
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libdbus-1-dev
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Run WASM crate tests
+        run: cargo test --manifest-path crates/shaderstudio_wasm/Cargo.toml
+
+      - name: Run Tauri desktop crate tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build production frontend bundle
+        run: npm run build
+
+      - name: Assert dist/ bundle stays under 15 MB
+        shell: bash
+        run: |
+          total_bytes=$(find dist -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+          max_bytes=$((15 * 1024 * 1024))
+          echo "dist/ total size: ${total_bytes} bytes (limit: ${max_bytes} bytes)"
+          if [ "$total_bytes" -ge "$max_bytes" ]; then
+            echo "::error::dist/ exceeded 15 MB budget (${total_bytes} >= ${max_bytes})"
+            exit 1
+          fi
 
   tauri-build:
+    name: Desktop Build (${{ matrix.os }})
     needs: quality
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04, macos-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo crates and target artifacts
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Install Linux deps
-        if: matrix.os == 'ubuntu-22.04'
+
+      - name: Install Linux Tauri system libraries
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
-      - run: npm ci
-      # --no-bundle: compile the app only; installers/updater artifacts need the signing key and are built in release.yml
-      - run: npx tauri build --no-bundle
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libdbus-1-dev
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build Tauri desktop application
+        run: npx tauri build
+        env:
+          CI: true

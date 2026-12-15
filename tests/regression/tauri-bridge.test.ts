@@ -4,6 +4,8 @@ import path from "path"
 import * as bridge from "@/desktop/tauriBridge"
 import {
   isTauri,
+  nativeHttpFetch,
+  nativeHttpStreamFetch,
   saveProjectNative,
   loadProjectNative,
   minimizeWindow,
@@ -16,6 +18,11 @@ import {
   pickOpenProjectPath,
   pickSaveProjectPath,
   getDefaultProjectPath,
+  setSecretNative,
+  hasSecretNative,
+  deleteSecretNative,
+  getLaunchFileNative,
+  saveExportBinaryNative,
   save_project_native,
   load_project_native,
 } from "@/desktop/tauriBridge"
@@ -69,6 +76,10 @@ describe("desktop/tauriBridge", () => {
         'edition = "2021"',
         'tauri = { version = "2.2"',
         'tauri-plugin-dialog = "2.2"',
+        "tauri-plugin-log",
+        "tauri-plugin-single-instance",
+        "tauri-plugin-updater",
+        "keyring",
         "serde",
         "tauri-build",
       ]) {
@@ -96,9 +107,15 @@ describe("desktop/tauriBridge", () => {
       expect(conf.bundle.icon).toEqual(
         expect.arrayContaining(["icons/32x32.png", "icons/128x128.png", "icons/icon.ico", "icons/icon.png"])
       )
+      expect(conf.bundle.fileAssociations).toEqual(
+        expect.arrayContaining([expect.objectContaining({ ext: ["shaderstudio"] })])
+      )
+      expect(conf.bundle.createUpdaterArtifacts).toBe(false)
+      expect(conf.bundle.windows?.nsis?.installMode).toBe("currentUser")
+      expect(conf.plugins?.updater?.active).toBe(false)
     })
 
-    it("capabilities/default.json grants only window permissions (dialogs run in Rust commands that record the picked path)", () => {
+    it("capabilities/default.json grants only window and log permissions (dialogs run in Rust commands that record the picked path)", () => {
       const cap = JSON.parse(fs.readFileSync(path.join(srcTauri, "capabilities/default.json"), "utf-8"))
       expect(cap.identifier).toBe("default")
       expect(cap.windows).toEqual(["main"])
@@ -108,8 +125,10 @@ describe("desktop/tauriBridge", () => {
           "core:window:allow-minimize",
           "core:window:allow-toggle-maximize",
           "core:window:allow-close",
+          "log:default",
         ].sort()
       )
+      expect(cap.permissions.some((p: string) => /^(dialog|fs|shell):/.test(p))).toBe(false)
     })
 
     it("tauri.conf.json ships a real CSP that still allows WASM, workers, textures and the local bridge", () => {
@@ -122,6 +141,7 @@ describe("desktop/tauriBridge", () => {
       expect(dir("script-src")).not.toMatch(/'unsafe-eval'|\*/)
       expect(dir("worker-src")).toMatch(/'self'.*blob:/)
       expect(dir("img-src")).toMatch(/blob:.*data:|data:.*blob:/)
+      expect(dir("img-src").split(/\s+/)).toContain("https:")
       expect(dir("connect-src")).toContain("ws://localhost:*")
       expect(dir("connect-src")).toContain("http://localhost:*")
       // Any HTTPS host for network calls, so custom AI endpoints work in the desktop build; scripts stay 'self'-only.
@@ -149,11 +169,21 @@ describe("desktop/tauriBridge", () => {
       expect(ico.readUInt16LE(2)).toBe(1)
       for (const f of ["icons/128x128.png", "icons/icon.png"]) expect(fs.existsSync(path.join(srcTauri, f))).toBe(true)
 
-      for (const f of ["main.rs", "lib.rs", "tray.rs", "commands/mod.rs"]) {
+      for (const f of ["main.rs", "lib.rs", "tray.rs", "commands/mod.rs", "commands/secrets.rs"]) {
         expect(fs.existsSync(path.join(srcTauri, "src", f)), f).toBe(true)
       }
       const fsDialog = fs.readFileSync(path.join(srcTauri, "src/commands/fs_dialog.rs"), "utf-8")
-      for (const s of ["pub async fn save_project_native", "pub async fn load_project_native", "pub async fn pick_open_project_native", "pub async fn pick_save_project_native", "PickedPaths", "File extension must be .shaderstudio or .json", "File not found:", "validate_project_path"]) {
+      for (const s of [
+        "pub async fn save_project_native",
+        "pub async fn load_project_native",
+        "pub async fn pick_open_project_native",
+        "pub async fn pick_save_project_native",
+        "pub async fn save_export_binary_native",
+        "PickedPaths",
+        "File extension must be .shaderstudio or .json",
+        "File not found:",
+        "validate_project_path",
+      ]) {
         expect(fsDialog).toContain(s)
       }
       // stub MCP protocol removed; tray explains how to connect the real stdio server instead
@@ -161,6 +191,7 @@ describe("desktop/tauriBridge", () => {
       const tray = fs.readFileSync(path.join(srcTauri, "src/tray.rs"), "utf-8")
       expect(tray).toContain("mcp-server.js")
       expect(tray).not.toContain("tray-start-mcp")
+      expect(tray).not.toContain("run:  npm run bridge")
     })
   })
 
@@ -395,6 +426,132 @@ describe("desktop/tauriBridge", () => {
       delete g.window.__TAURI_INTERNALS__
       await expect(loadProjectNative(target)).rejects.toThrow(`File not found: ${target}`)
     })
+
+    it("nativeHttpFetch handles 204/304 null-body statuses without throwing", async () => {
+      const invoke = vi.fn(async (_cmd: string, args: any) => ({
+        status: args.request.url.includes("not-modified") ? 304 : 204,
+        status_text: args.request.url.includes("not-modified") ? "Not Modified" : "No Content",
+        headers: {},
+        body: "",
+      }))
+      withTauri(invoke)
+
+      const res204 = await nativeHttpFetch({ url: "https://api.openai.com/v1/empty", method: "GET" })
+      expect(res204.status).toBe(204)
+      expect(await res204.text()).toBe("")
+
+      const res304 = await nativeHttpFetch({ url: "https://api.openai.com/v1/not-modified", method: "GET" })
+      expect(res304.status).toBe(304)
+      expect(await res304.text()).toBe("")
+    })
+
+    it("nativeHttpStreamFetch streams incremental chunks via Tauri Channel (including out-of-order delivery) and aborts cleanly", async () => {
+      await expect(
+        nativeHttpStreamFetch({ url: "https://api.openai.com/v1/chat/completions", method: "POST" })
+      ).rejects.toThrow("Tauri runtime not available")
+
+      const callbacks = new Map<number, (data: unknown) => void>()
+      let cbSeq = 1
+      let activeCb: ((data: unknown) => void) | null = null
+      const abortedIds: string[] = []
+      const invoke = vi.fn(async (cmd: string, args: any) => {
+        if (cmd === "http_stream_native") {
+          const channelStr = args.onEvent.toJSON() as string
+          const id = Number(channelStr.split(":")[1])
+          activeCb = callbacks.get(id) ?? null
+          // Deliver meta, then chunk index 2 BEFORE chunk index 1 to verify ordered Channel assembly
+          queueMicrotask(() => {
+            activeCb?.({
+              index: 0,
+              message: {
+                type: "meta",
+                status: 200,
+                status_text: "OK",
+                headers: { "content-type": "text/event-stream" },
+              },
+            })
+            activeCb?.({
+              index: 2,
+              message: { type: "chunk", data: Array.from(new TextEncoder().encode("world")) },
+            })
+            activeCb?.({
+              index: 1,
+              message: { type: "chunk", data: Array.from(new TextEncoder().encode("hello ")) },
+            })
+            activeCb?.({ index: 3, message: { type: "done" } })
+            activeCb?.({ index: 4, end: true })
+          })
+          return undefined
+        }
+        if (cmd === "http_abort_native") {
+          abortedIds.push(args.requestId)
+          return undefined
+        }
+        return undefined
+      })
+
+      g.window = {
+        __TAURI_INTERNALS__: {
+          invoke,
+          transformCallback: (fn: (data: unknown) => void) => {
+            const id = cbSeq++
+            callbacks.set(id, fn)
+            return id
+          },
+          unregisterCallback: (id: number) => {
+            callbacks.delete(id)
+          },
+        },
+      }
+
+      const streamRes = await nativeHttpStreamFetch({
+        url: "https://api.openai.com/v1/chat/completions",
+        method: "POST",
+        body: JSON.stringify({ stream: true }),
+      })
+      expect(streamRes.status).toBe(200)
+      expect(await streamRes.text()).toBe("hello world")
+      expect(callbacks.size).toBe(0)
+
+      // Abort mid-stream triggers http_abort_native and rejects reader
+      const controller = new AbortController()
+      let capturedReqId = ""
+      const invokeHang = vi.fn(async (cmd: string, args: any) => {
+        if (cmd === "http_stream_native") {
+          capturedReqId = args.requestId
+          const id = Number(String(args.onEvent.toJSON()).split(":")[1])
+          const cb = callbacks.get(id)
+          queueMicrotask(() => {
+            cb?.({
+              index: 0,
+              message: { type: "meta", status: 200, status_text: "OK", headers: { "content-type": "text/event-stream" } },
+            })
+            cb?.({
+              index: 1,
+              message: { type: "chunk", data: Array.from(new TextEncoder().encode("part1")) },
+            })
+          })
+          return undefined
+        }
+        if (cmd === "http_abort_native") {
+          abortedIds.push(args.requestId)
+          return undefined
+        }
+        return undefined
+      })
+      g.window.__TAURI_INTERNALS__.invoke = invokeHang
+
+      const abortableRes = await nativeHttpStreamFetch(
+        { url: "https://api.openai.com/v1/chat/completions", method: "POST" },
+        controller.signal
+      )
+      const reader = abortableRes.body!.getReader()
+      const first = await reader.read()
+      expect(new TextDecoder().decode(first.value)).toBe("part1")
+      controller.abort()
+      await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" })
+      expect(abortedIds).toContain(capturedReqId)
+    })
   })
 
   describe("native dialogs", () => {
@@ -425,6 +582,50 @@ describe("desktop/tauriBridge", () => {
       expect(await pickSaveProjectPath()).toBeNull()
       invoke.mockRejectedValueOnce(new Error("boom"))
       expect(await pickSaveProjectPath()).toBeNull()
+    })
+  })
+
+  describe("OS keychain secrets, launch file, and binary exports", () => {
+    it("enforces secret provider allowlist and supports browser fallback + Tauri IPC", async () => {
+      await expect(setSecretNative("ollama" as any, "secret")).rejects.toThrow("Unsupported secret provider")
+      await expect(hasSecretNative("../gemini" as any)).rejects.toThrow("Unsupported secret provider")
+      await expect(deleteSecretNative("GEMINI" as any)).rejects.toThrow("Unsupported secret provider")
+
+      expect(await hasSecretNative("gemini")).toBe(false)
+      await setSecretNative("gemini", "AIza-mem")
+      expect(await hasSecretNative("gemini")).toBe(true)
+      await deleteSecretNative("gemini")
+      expect(await hasSecretNative("gemini")).toBe(false)
+
+      const invoke = vi.fn(async (cmd: string) => {
+        if (cmd === "has_secret_native") return true
+        if (cmd === "get_launch_file_native") return "C:/Projects/demo.shaderstudio"
+        if (cmd === "save_export_binary_native") return "C:/Exports/frame.png"
+        return null
+      })
+      withTauri(invoke)
+
+      await setSecretNative("openai", "sk-new")
+      expect(invoke).toHaveBeenCalledWith("set_secret_native", { provider: "openai", value: "sk-new" })
+      expect(await hasSecretNative("openai")).toBe(true)
+      expect(invoke).toHaveBeenCalledWith("has_secret_native", { provider: "openai" })
+      await deleteSecretNative("openai")
+      expect(invoke).toHaveBeenCalledWith("delete_secret_native", { provider: "openai" })
+
+      expect(await getLaunchFileNative()).toBe("C:/Projects/demo.shaderstudio")
+      expect(invoke).toHaveBeenCalledWith("get_launch_file_native")
+
+      const bytes = new Uint8Array([137, 80, 78, 71])
+      expect(await saveExportBinaryNative("frame.png", bytes)).toBe("C:/Exports/frame.png")
+      expect(invoke).toHaveBeenCalledWith("save_export_binary_native", {
+        defaultFilename: "frame.png",
+        bytes: [137, 80, 78, 71],
+      })
+    })
+
+    it("returns null for launch file and export save outside Tauri", async () => {
+      expect(await getLaunchFileNative()).toBeNull()
+      expect(await saveExportBinaryNative("frame.png", new Uint8Array([1, 2, 3]))).toBeNull()
     })
   })
 

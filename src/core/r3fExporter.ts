@@ -273,23 +273,44 @@ export function buildThreeVertexShader(fragmentSource: string): string {
 }
 
 /**
- * three.js ShaderMaterial wants no `#version` line and (without glslVersion) `gl_FragColor`: drop the GLSL ES 3.00 header
- * and the `out vec4` declaration and rename that output token-aware.
+ * three.js ShaderMaterial wants no `#version` line and (without glslVersion) `gl_FragColor`: drop the GLSL ES 3.00 header,
+ * convert `in` varyings to `varying`, `texture()` to `texture2D()`, and rename `out vec4` output token-aware.
  */
 export function prepareThreeFragment(source: string): string {
   const { outName } = splitGlsl(source)
-  if (!outName) return source
-  const mask = maskNonCode(source)
-  const decl = /^[ \t]*(?:layout\s*\([^)]*\)\s*)?out\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+\w+\s*;[ \t]*\n?/gm
-  let stripped = ""
-  let last = 0
-  for (let m = decl.exec(mask); m; m = decl.exec(mask)) {
-    stripped += source.slice(last, m.index)
-    last = m.index + m[0].length
+  let stripped = source
+  if (outName) {
+    const mask = maskNonCode(stripped)
+    const decl = /^[ \t]*(?:layout\s*\([^)]*\)\s*)?out\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+\w+\s*;[ \t]*\n?/gm
+    let out = ""
+    let last = 0
+    for (let m = decl.exec(mask); m; m = decl.exec(mask)) {
+      out += stripped.slice(last, m.index)
+      last = m.index + m[0].length
+    }
+    stripped = out + stripped.slice(last)
   }
-  stripped += source.slice(last)
+
+  // Convert GLSL ES 3.00 fragment `in` varyings -> GLSL 1.00 `varying` so they match `buildThreeVertexShader`
+  const hasGlsl3 = Boolean(outName) || /^[ \t]*#version\s+300\s+es/m.test(maskNonCode(stripped)) || /^[ \t]*(?:layout\s*\([^)]*\)\s*)?(?:(?:flat|smooth|noperspective|centroid)\s+)*in\s+/m.test(maskNonCode(stripped))
+  if (!hasGlsl3) return source
+
+  {
+    const mask = maskNonCode(stripped)
+    const inRe = new RegExp(String.raw`^[ \t]*${LAYOUT}${QUAL}in\s+(${DECL_TYPE}\s+\w+\s*;)`, "gm")
+    let out = ""
+    let last = 0
+    for (let m = inRe.exec(mask); m; m = inRe.exec(mask)) {
+      out += stripped.slice(last, m.index) + "varying " + stripped.slice(m.index + m[0].length - m[1].length, m.index + m[0].length)
+      last = m.index + m[0].length
+    }
+    stripped = out + stripped.slice(last)
+  }
+
   stripped = stripped.replace(/^[ \t]*#version[^\n]*\n?/m, "")
-  return rewriteIdentifiers(stripped, { [outName]: "gl_FragColor" }).replace(/^\s+/, "")
+  const rules: Record<string, IdentRule> = { texture: "texture2D" }
+  if (outName) rules[outName] = "gl_FragColor"
+  return rewriteIdentifiers(stripped, rules).replace(/^\s+/, "")
 }
 
 const isColorish = (u: ParsedUniform) => ["vec3f", "vec3", "color"].includes(String(u.type)) || u.kind === "color"
@@ -303,13 +324,13 @@ export function threeUniformEntries(uniforms: ParsedUniform[] | undefined, value
     const t = String(u.type)
     if (isColorish(u)) {
       const arr = Array.isArray(val) ? val : [1, 1, 1]
-      entries.push([u.name, `new THREE.Color(${arr[0]}, ${arr[1]}, ${arr[2]})`])
+      entries.push([u.name, `new THREE.Color(${arr[0] ?? 1}, ${arr[1] ?? 1}, ${arr[2] ?? 1})`])
     } else if (t === "vec2f" || t === "vec2") {
       const arr = Array.isArray(val) ? val : [1, 1]
-      entries.push([u.name, `new THREE.Vector2(${arr[0]}, ${arr[1]})`])
+      entries.push([u.name, `new THREE.Vector2(${arr[0] ?? 1}, ${arr[1] ?? 1})`])
     } else if (t === "vec4f" || t === "vec4") {
       const arr = Array.isArray(val) ? val : [0, 0, 0, 1]
-      entries.push([u.name, `new THREE.Vector4(${arr[0]}, ${arr[1]}, ${arr[2]}, ${arr[3]})`])
+      entries.push([u.name, `new THREE.Vector4(${arr[0] ?? 0}, ${arr[1] ?? 0}, ${arr[2] ?? 0}, ${arr[3] ?? 1})`])
     } else if (t === "sampler2D" || t === "texture" || u.kind === "texture") {
       entries.push([u.name, "null"])
     } else {
@@ -368,8 +389,9 @@ export function generateR3FExport(materialName: string, options?: R3FExportOptio
   const uniformProps = ["u_time: 0", "u_resolution: new THREE.Vector2()", ...threeUniformEntries(options?.uniforms, options?.uniformValues).map(([k, v]) => `${k}: ${v}`)]
 
   return `
+import { useRef } from 'react';
 import * as THREE from 'three';
-import { extend } from '@react-three/fiber';
+import { extend, useFrame, useThree } from '@react-three/fiber';
 import { shaderMaterial } from '@react-three/drei';
 
 export const ${safeName}Material = shaderMaterial(
@@ -384,12 +406,21 @@ ${indent(escapeTemplate(fragmentShader), "    ")}
 
 extend({ ${safeName}Material });
 
-export const StorybookPreview = () => (
-  <mesh>
-    ${options?.geometry ? threeGeometry(options.geometry).jsx : "<planeGeometry args={[2, 2]} />"}
-    <${safeName}Material />
-  </mesh>
-);
+export const StorybookPreview = () => {
+  const materialRef = useRef<any>(null);
+  const { size } = useThree();
+  useFrame((_, delta) => {
+    if (!materialRef.current) return;
+    materialRef.current.u_time += delta;
+    materialRef.current.u_resolution?.set(size.width, size.height);
+  });
+  return (
+    <mesh>
+      ${options?.geometry ? threeGeometry(options.geometry).jsx : "<planeGeometry args={[2, 2]} />"}
+      <${safeName}Material ref={materialRef} />
+    </mesh>
+  );
+};
 `.trim()
 }
 
@@ -399,19 +430,21 @@ export function generateR3FComponent(options?: R3FExportOptions): string {
   const vertex = options?.vertexShader || buildThreeVertexShader(fragment)
   const geo = threeGeometry(options?.geometry)
   const uniforms = (options?.uniforms ?? []).filter((u) => u.name !== "u_time" && u.name !== "u_resolution")
+  const uniformNames = uniforms.map((u) => u.name)
   const propTypes = uniforms
     .map((u) => `  ${u.name}?: ${isColorish(u) ? "THREE.ColorRepresentation" : u.type === "vec2f" ? "[number, number]" : u.type === "vec4f" ? "[number, number, number, number]" : u.type === "bool" ? "boolean" : "number"}`)
     .join("\n")
   const inits = threeUniformEntries(uniforms, options?.uniformValues)
     .map(([k, v]) => `      ${k}: { value: ${v} },`)
     .join("\n")
+  const destructure = uniformNames.length ? `{ ${uniformNames.join(", ")}, ...meshProps }` : "meshProps"
 
   return `// =====================================================================
 // Generated by Shader Studio (https://github.com/Binitpyro/ShaderStudio)
 // React Three Fiber (R3F) Component
 // =====================================================================
 import { useRef, useMemo, useEffect } from "react"
-import { useFrame } from "@react-three/fiber"
+import { useFrame, useThree } from "@react-three/fiber"
 import * as THREE from "three"
 
 export interface CustomShaderMeshProps {
@@ -425,34 +458,64 @@ const FRAGMENT_SHADER = \`${escapeTemplate(fragment.trim())}\`
 
 export function CustomShaderMesh(props: CustomShaderMeshProps) {
   const materialRef = useRef<THREE.ShaderMaterial>(null)
+  const { size } = useThree()
+  const ${destructure} = props
 
   const uniforms = useMemo(
     () => ({
       u_time: { value: 0 },
-      u_resolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+      u_resolution: {
+        value: new THREE.Vector2(
+          typeof window !== "undefined" ? window.innerWidth : 1920,
+          typeof window !== "undefined" ? window.innerHeight : 1080
+        ),
+      },
 ${inits}
     }),
     []
   )
 
-  // Update uniforms when props change
+  // Keep resolution synchronized with R3F canvas resize
   useEffect(() => {
-    if (!materialRef.current) return
+    if (materialRef.current?.uniforms.u_resolution?.value instanceof THREE.Vector2) {
+      materialRef.current.uniforms.u_resolution.value.set(size.width, size.height)
+    }
+  }, [size.width, size.height])
+
+  // Update uniforms safely when props change without overwriting Three.js instances
+  useEffect(() => {
+    const mat = materialRef.current
+    if (!mat) return
     Object.entries(props).forEach(([key, val]) => {
-      const u = materialRef.current?.uniforms[key]
-      if (u) u.value = val
+      if (val === undefined) return
+      const u = mat.uniforms[key]
+      if (!u) return
+      if (u.value instanceof THREE.Color) {
+        if (Array.isArray(val)) u.value.setRGB(val[0] ?? 1, val[1] ?? 1, val[2] ?? 1)
+        else u.value.set(val as THREE.ColorRepresentation)
+      } else if (u.value instanceof THREE.Vector2 && Array.isArray(val)) {
+        u.value.set(val[0] ?? 0, val[1] ?? 0)
+      } else if (u.value instanceof THREE.Vector3 && Array.isArray(val)) {
+        u.value.set(val[0] ?? 0, val[1] ?? 0, val[2] ?? 0)
+      } else if (u.value instanceof THREE.Vector4 && Array.isArray(val)) {
+        u.value.set(val[0] ?? 0, val[1] ?? 0, val[2] ?? 0, val[3] ?? 1)
+      } else {
+        u.value = val
+      }
     })
   }, [props])
 
   // Real-time animation loop
   useFrame((_, delta) => {
-    if (materialRef.current?.uniforms.u_time) {
-      materialRef.current.uniforms.u_time.value += delta
+    const u = materialRef.current?.uniforms
+    if (u?.u_time) u.u_time.value += delta
+    if (u?.u_resolution?.value instanceof THREE.Vector2) {
+      u.u_resolution.value.set(size.width, size.height)
     }
   })
 
   return (
-    <mesh {...props}>
+    <mesh {...meshProps}>
       ${geo.note ? `{/* ${geo.note} */}\n      ` : ""}${geo.jsx}
       <shaderMaterial
         ref={materialRef}

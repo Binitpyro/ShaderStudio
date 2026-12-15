@@ -116,7 +116,13 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
           uniformValues,
           shaderName: "Custom/ShaderStudioEffect",
           geometry,
-          bakedMaps: bakeResult ? Object.fromEntries(Object.entries(bakeResult.maps).map(([k, v]) => [k, { dataUrl: v.dataUrl }])) : undefined,
+          bakedMaps: bakeResult
+            ? Object.fromEntries(
+                Object.entries(bakeResult.maps).map(([k, v]) => [k, { dataUrl: v.dataUrl, blob: v.blob, width: v.width, height: v.height }])
+              )
+            : undefined,
+          bakedWidth: bakeResult?.resolution,
+          bakedHeight: bakeResult?.resolution,
         })
       } catch (err) {
         res = { error: err instanceof Error ? err.message : String(err) }
@@ -166,6 +172,17 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
     shareTimer.current = setTimeout(() => setShareStatus(null), 2500)
   }
 
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  }
+
   const handleDownload = () => {
     if (!activeCode) return
     let filename = "ShaderStudio_Export.txt"
@@ -185,15 +202,7 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
       filename = `ShaderStudio_Shader.${ext}`
     }
 
-    const blob = new Blob([activeCode], { type: "text/plain;charset=utf-8" })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    triggerBlobDownload(new Blob([activeCode], { type: "text/plain;charset=utf-8" }), filename)
   }
 
   const handleDownloadNpmZip = async () => {
@@ -206,15 +215,7 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
         return
       }
       const zipBytes = createNpmPackageZip("@shaderstudio/custom-material", glsl.code, { uniforms: parsedUniforms, uniformValues })
-      const blob = new Blob([zipBytes as unknown as BlobPart], { type: "application/zip" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = "shaderstudio-material-package.zip"
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      triggerBlobDownload(new Blob([zipBytes as unknown as BlobPart], { type: "application/zip" }), "shaderstudio-material-package.zip")
     } catch (err) {
       console.error("Failed to generate npm package zip:", err)
       setActionError(err instanceof Error ? err.message : String(err))
@@ -244,21 +245,18 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
   const handleDownloadPbrZip = () => {
     if (!bakeResult) return
     const zipBytes = bakeResult.createZip()
-    const blob = new Blob([zipBytes as unknown as BlobPart], { type: "application/zip" })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = `ShaderStudio_PBR_Maps_${pbrResolution}px.zip`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+    triggerBlobDownload(new Blob([zipBytes as unknown as BlobPart], { type: "application/zip" }), `ShaderStudio_PBR_Maps_${pbrResolution}px.zip`)
   }
 
   const handleDownloadSingleMap = (map: PbrMapItem) => {
+    const filename = `${map.id}_${map.width}x${map.height}.png`
+    if (map.blob) {
+      triggerBlobDownload(map.blob, filename)
+      return
+    }
     const a = document.createElement("a")
     a.href = map.dataUrl
-    a.download = `${map.id}_${map.width}x${map.height}.png`
+    a.download = filename
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)

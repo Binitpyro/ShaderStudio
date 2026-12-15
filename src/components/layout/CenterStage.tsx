@@ -28,23 +28,41 @@ export function CenterStage() {
 
   // Drive collapse from the store (both directions are idempotent).
   useEffect(() => {
-    const sync = (panel: ReturnType<typeof usePanelRef>["current"], visible: boolean) => {
+    const sync = (
+      panel: ReturnType<typeof usePanelRef>["current"],
+      visible: boolean,
+      fallbackSize: string,
+    ) => {
       if (!panel) return
-      if (visible && panel.isCollapsed()) panel.expand()
-      else if (!visible && !panel.isCollapsed()) panel.collapse()
+      if (visible) {
+        if (panel.isCollapsed()) panel.expand()
+        if (panel.getSize().asPercentage < 15) panel.resize(fallbackSize)
+      } else if (!panel.isCollapsed()) {
+        panel.collapse()
+      }
     }
-    sync(viewportRef.current, maximizedPanel !== "editor")
-    sync(editorRef.current, maximizedPanel !== "viewport")
+    sync(viewportRef.current, maximizedPanel !== "editor", "55%")
+    sync(editorRef.current, maximizedPanel !== "viewport", "45%")
   }, [maximizedPanel, viewportRef, editorRef])
 
   // Dragging a pane shut by hand == maximizing the other one.
-  const onPaneResize = (self: "viewport" | "editor") => (size: { inPixels: number }) => {
-    const other = (self === "viewport" ? editorRef : viewportRef).current
-    if (size.inPixels > 0 || !other || other.getSize().inPixels <= 0) return
-    const st = useLayoutStore.getState()
-    const target = self === "viewport" ? "editor" : "viewport"
-    if (st.maximizedPanel !== target) st.setMaximizedPanel(target)
-  }
+  const onPaneResize =
+    (self: "viewport" | "editor") =>
+    (
+      size: { asPercentage: number; inPixels: number },
+      _id?: string | number,
+      prevSize?: { asPercentage: number; inPixels: number },
+    ) => {
+      if (!prevSize || (prevSize.inPixels <= 0 && prevSize.asPercentage <= 0)) return
+      if (size.inPixels > 0 || size.asPercentage > 0) return
+      const other = (self === "viewport" ? editorRef : viewportRef).current
+      if (!other) return
+      const otherSize = other.getSize()
+      if (otherSize.inPixels <= 0 && otherSize.asPercentage <= 0) return
+      const st = useLayoutStore.getState()
+      const target = self === "viewport" ? "editor" : "viewport"
+      if (st.maximizedPanel !== target) st.setMaximizedPanel(target)
+    }
 
   const isVertical = splitOrientation === "vertical"
   const maximized = maximizedPanel !== "none"

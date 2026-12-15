@@ -1,4 +1,4 @@
-import { useState, useRef } from "react"
+import { useState, useRef, useEffect, useCallback } from "react"
 import { useDialogA11y } from "@/lib/useDialogA11y"
 import { Button, IconButton, Label, Select } from "@/components/ui"
 import {
@@ -12,6 +12,7 @@ import {
 } from "lucide-react"
 import { videoLoopRecorder, type RecordResult } from "@/core/videoRecorder"
 import { viewportCapture } from "@/utils/frameCapture"
+import { renderCoordinator } from "@/core/renderCoordinator"
 
 interface VideoLoopRecorderModalProps {
   isOpen: boolean
@@ -22,6 +23,7 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
   const [duration, setDuration] = useState<number>(4)
   const [fps, setFps] = useState<number>(60)
   const [bitrateMbps, setBitrateMbps] = useState<number>(20)
+  const [deterministic, setDeterministic] = useState<boolean>(true)
   const [isRecording, setIsRecording] = useState(false)
   const [progress, setProgress] = useState<{ elapsedSeconds: number; targetSeconds: number; percent: number }>({
     elapsedSeconds: 0,
@@ -32,8 +34,32 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
   const [error, setError] = useState<string | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
 
+  const clearResult = useCallback(() => {
+    videoLoopRecorder.revokeLastUrl()
+    setResult(null)
+  }, [])
+
+  const handleClose = useCallback(() => {
+    if (isRecording) return
+    clearResult()
+    onClose()
+  }, [isRecording, clearResult, onClose])
+
+  useEffect(() => {
+    if (!isOpen) {
+      videoLoopRecorder.revokeLastUrl()
+      setResult(null)
+    }
+  }, [isOpen])
+
+  useEffect(() => {
+    return () => {
+      videoLoopRecorder.revokeLastUrl()
+    }
+  }, [])
+
   const dialogRef = useRef<HTMLDivElement>(null)
-  useDialogA11y(dialogRef, isOpen, onClose, !isRecording)
+  useDialogA11y(dialogRef, isOpen, handleClose, !isRecording)
 
   if (!isOpen) return null
 
@@ -46,7 +72,7 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
 
     setIsRecording(true)
     setError(null)
-    setResult(null)
+    clearResult()
     setProgress({ elapsedSeconds: 0, targetSeconds: duration, percent: 0 })
 
     try {
@@ -55,6 +81,8 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
         durationSeconds: duration,
         fps,
         bitrateMbps,
+        deterministic,
+        seek: deterministic ? (t) => renderCoordinator.seek(t) : undefined,
         onProgress: (p) => setProgress(p),
       })
       setResult(res)
@@ -69,12 +97,16 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
     videoLoopRecorder.stopRecording()
   }
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!result) return
-    videoLoopRecorder.downloadVideo(
-      result.blob,
-      `ShaderStudio_Loop_${result.durationSeconds}s_${fps}fps.webm`
-    )
+    try {
+      await videoLoopRecorder.saveVideo(
+        result.blob,
+        `ShaderStudio_Loop_${result.durationSeconds}s_${fps}fps.webm`
+      )
+    } catch (err: any) {
+      setError(err?.message || "Failed to save video loop")
+    }
   }
 
   return (
@@ -85,7 +117,7 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
             <Video className="size-4 text-brand-text" />
             <h2 className="text-sm font-medium text-fg">Record video loop</h2>
           </div>
-          <IconButton label="Close" onClick={onClose} disabled={isRecording}><X /></IconButton>
+          <IconButton label="Close" onClick={handleClose} disabled={isRecording}><X /></IconButton>
         </div>
 
         <div className="flex flex-col gap-4 p-4">
@@ -114,7 +146,7 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
               </div>
               <div className="flex items-center gap-2">
                 <Button variant="primary" onClick={handleDownload} className="flex-1"><Download />Download WebM</Button>
-                <Button variant="outline" onClick={() => setResult(null)}><RotateCcw />Record another</Button>
+                <Button variant="outline" onClick={clearResult}><RotateCcw />Record another</Button>
               </div>
             </div>
           ) : (
@@ -143,6 +175,17 @@ export function VideoLoopRecorderModal({ isOpen, onClose }: VideoLoopRecorderMod
                   <option value={25}>25 Mbps, production</option>
                   <option value={15}>15 Mbps, web</option>
                   <option value={8}>8 Mbps, compact</option>
+                </Select>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="loop-capture-mode">Capture timing</Label>
+                <Select
+                  id="loop-capture-mode"
+                  value={deterministic ? "deterministic" : "realtime"}
+                  onChange={(e) => setDeterministic(e.target.value === "deterministic")}
+                >
+                  <option value="deterministic">Deterministic frame-stepping (seamless loop)</option>
+                  <option value="realtime">Real-time live capture</option>
                 </Select>
               </div>
               {error && (

@@ -2,6 +2,7 @@ import type { Node, Edge } from "@xyflow/react"
 import { buildSdfTree, type GraphNodeData, type RaymarchNodeData } from "./graphCompiler"
 import { compileSdfToGlsl, compileSdfToWgsl, collectSdfUniforms, type SdfTreeNode, type SdfCompileOptions } from "./sdf/sdfCompiler"
 import { validateMathExpression, compileMathExpressionToWgsl } from "./mathExpressionValidator"
+import { compileShaderGraph } from "./shaderNodes/shaderGraphCompiler"
 
 // Kept out of graphCompiler.ts so the lazy inspector owns this code instead of the entry chunk.
 // ---------------------------------------------------------------------------------------------
@@ -56,14 +57,30 @@ class PreviewError extends Error {}
 const WGSL_VEC: Record<PreviewValueType, string> = { float: "f32", vec2: "vec2f", vec3: "vec3f", vec4: "vec4f" }
 const PREVIEW_DIM: Record<PreviewValueType, number> = { float: 1, vec2: 2, vec3: 3, vec4: 4 }
 const PREVIEW_GLOBAL_INPUTS = ["a", "b", "c", "d", "x", "y", "z", "w"]
+const PREVIEW_BUILTIN_GLOBALS = new Set(["uv", "time", "u_time", "resolution", "u_resolution"])
 const ident = (s: string) => (s.replace(/[^A-Za-z0-9_]/g, "_") || "param")
 
 function toThreeGlsl(glsl: string): string {
+  if (/^in vec3 v_world_pos;/m.test(glsl)) {
+    return glsl
+      .replace(/^out vec4 fragColor;\r?\n/m, "")
+      .replace(/\bfragColor\b/g, "gl_FragColor")
+  }
   return glsl
     .replace(/^in vec2 v_uv;\n/m, "")
     .replace(/^out vec4 fragColor;\n/m, "")
     .replace(/\bfragColor\b/g, "gl_FragColor")
     .replace("precision highp float;\n", "precision highp float;\n#define v_uv (gl_FragCoord.xy / u_resolution)\n")
+}
+
+function toWebGl2PreviewGlsl(glsl: string): string {
+  return glsl
+    .replace(/^in vec3 v_world_pos;\r?\n/m, "")
+    .replace(/^in vec3 v_normal;\r?\n/m, "")
+    .replace(
+      /void main\(\) \{\r?\n/,
+      "void main() {\n  vec3 v_world_pos = vec3(v_uv * 2.0 - 1.0, 0.0);\n  vec3 v_normal = vec3(0.0, 0.0, 1.0);\n"
+    )
 }
 
 function wrapPreviewColor(ref: string, type: PreviewValueType, lang: "glsl" | "wgsl"): string {
@@ -142,6 +159,7 @@ function emitPreviewValue(ctx: PreviewCtx, id: string): PreviewRef {
     const wgslIn: string[] = []
     for (const name of declared) {
       const edge = inEdges.find((e) => e.targetHandle === name) ?? unmatched[nextUnmatched++]
+      if (!edge && PREVIEW_BUILTIN_GLOBALS.has(name)) continue
       const ref = edge ? emitPreviewValue(ctx, edge.source) : zero
       glslIn.push(`${ref.type} ${ident(name)} = ${ref.glsl};`)
       wgslIn.push(`let ${ident(name)}: ${WGSL_VEC[ref.type]} = ${ref.wgsl};`)
@@ -228,6 +246,81 @@ export function compileNodePreview(
       case "sdf_primitive":
       case "sdf_operator":
         return { status: "ok", ...raymarchPreview(null, buildSdfTree(node.id, rawNodes, edges)) }
+      case "shader_math":
+      case "shader_vector_math":
+      case "shader_combine_xyz":
+      case "shader_separate_xyz":
+      case "shader_combine_color":
+      case "shader_separate_color":
+      case "shader_mix":
+      case "shader_map_range":
+      case "shader_value":
+      case "shader_color":
+      case "shader_tex_coord":
+      case "shader_color_ramp":
+      case "shader_noise":
+      case "shader_principled_bsdf": {
+        const ancestorIds = new Set<string>()
+        const stack = [node.id]
+        while (stack.length > 0) {
+          const cur = stack.pop()!
+          if (ancestorIds.has(cur)) continue
+          ancestorIds.add(cur)
+          for (const e of edges) {
+            if (e.target === cur && nodes.has(e.source) && !ancestorIds.has(e.source)) {
+              stack.push(e.source)
+            }
+          }
+        }
+        const subNodes = rawNodes.filter(
+          (n) => ancestorIds.has(n.id) && n.data.type !== "output" && n.data.type !== "material"
+        )
+        const subNodeIds = new Set(subNodes.map((n) => n.id))
+        const subEdges = edges.filter((e) => subNodeIds.has(e.source) && subNodeIds.has(e.target))
+
+        const virtualOutput: Node<any> = {
+          id: "__preview_output__",
+          type: "output",
+          position: { x: 0, y: 0 },
+          data: { type: "output" },
+        }
+        const virtualEdge: Edge = {
+          id: "__preview_edge__",
+          source: node.id,
+          target: "__preview_output__",
+          sourceHandle: "default",
+          targetHandle: "surface",
+        }
+        const res = compileShaderGraph([...subNodes, virtualOutput], [...subEdges, virtualEdge])
+        if (res.isShaderGraph) {
+          const textures: PreviewTexture[] = []
+          if (res.textures?.length) {
+            for (const t of res.textures) {
+              const version = options.textureSrc?.(t.textureId)
+              if (options.textureSrc && version === undefined) {
+                return { status: "error", error: "Texture not found in the project." }
+              }
+              textures.push({ name: t.name, textureId: t.textureId, ...(version !== undefined ? { version } : {}) })
+            }
+          }
+          return {
+            status: "ok",
+            source: {
+              wgsl: res.wgsl,
+              glsl: toWebGl2PreviewGlsl(res.glsl),
+              glslThree: toThreeGlsl(res.glsl),
+            },
+            uniforms: Object.entries(res.uniforms).map(([field, u]) => ({
+              field,
+              sourceName: field,
+              type: (u.type === "color" ? "vec3" : u.type) as PreviewValueType,
+              defaultValue: typeof u.value === "number" || Array.isArray(u.value) ? u.value : 0,
+            })),
+            ...(textures.length ? { textures } : {}),
+          }
+        }
+        return { status: "none" }
+      }
       case "uniform":
       case "texture":
       case "time":
@@ -260,7 +353,7 @@ export function compileNodePreview(
           "  var output: VertexOutput;", "  output.position = vec4f(input.position.xy, 0.0, 1.0);", "  output.uv = input.position.xy * 0.5 + 0.5;", "  return output;", "}",
           "const PI: f32 = 3.14159265359;", "const TAU: f32 = 6.28318530718;", "const E: f32 = 2.71828182846;",
           "@fragment fn fragment_main(input: VertexOutput) -> @location(0) vec4f {",
-          "  let uv = input.uv;", "  let time = uniforms.time;", "  let resolution = uniforms.resolution;",
+          "  let uv = input.uv;", "  let time = uniforms.time;", "  let u_time = uniforms.time;", "  let resolution = uniforms.resolution;", "  let u_resolution = uniforms.resolution;",
           ...ctx.wgsl.map((s) => `  ${s}`),
           `  return ${wrapPreviewColor(shown.wgsl, shown.type, "wgsl")};`, "}", "",
         ].join("\n")

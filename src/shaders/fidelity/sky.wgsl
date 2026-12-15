@@ -26,21 +26,30 @@ fn vertex_main(@builtin(vertex_index) vi: u32) -> VOut {
 
 const PI: f32 = 3.141592653589793;
 
+fn safeNormalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let lenSq = dot(v, v);
+  if (lenSq > 1.0e-12) {
+    return v * inverseSqrt(lenSq);
+  }
+  return fallback;
+}
+
 fn airMass(cosZenith: f32) -> f32 {
-  let c = max(cosZenith, 0.0);
-  return 1.0 / (c + 0.15 * pow(93.885 - degrees(acos(c)), -1.253));
+  let c = clamp(cosZenith, 0.0, 1.0);
+  let zenithDeg = degrees(acos(min(c, 1.0)));
+  return 1.0 / (c + 0.15 * pow(max(93.885 - zenithDeg, 0.001), -1.253));
 }
 
 @fragment
 fn fragment_main(in: VOut) -> @location(0) vec4<f32> {
-  let dir = normalize(u.camForward.xyz + in.uv.x * u.camRight.xyz + in.uv.y * u.camUp.xyz);
-  let sunDir = normalize(u.sun.xyz);
+  let dir = safeNormalize(u.camForward.xyz + in.uv.x * u.camRight.xyz + in.uv.y * u.camUp.xyz, vec3<f32>(0.0, 0.0, -1.0));
+  let sunDir = safeNormalize(u.sun.xyz, vec3<f32>(0.0, 1.0, 0.0));
   let betaR = vec3<f32>(5.8e-3, 13.5e-3, 33.1e-3);
-  let betaM = vec3<f32>(21.0e-3) * u.params.x * 0.1;
-  let mu = dot(dir, sunDir);
+  let betaM = vec3<f32>(21.0e-3) * max(u.params.x, 0.0) * 0.1;
+  let mu = clamp(dot(dir, sunDir), -1.0, 1.0);
   let g = 0.76;
   let phaseR = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
-  let phaseM = (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+  let phaseM = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * mu, 1.0e-4), 1.5));
 
   let viewAir = airMass(max(dir.y, 0.0)) * 8.0;
   let sunAir = airMass(max(sunDir.y, 0.0)) * 8.0;
@@ -56,6 +65,6 @@ fn fragment_main(in: VOut) -> @location(0) vec4<f32> {
   // Below the horizon fade to a dim ground tone
   let ground = vec3<f32>(0.08, 0.08, 0.09) * max(sunDir.y, 0.05);
   col = mix(col, ground, smoothstep(0.0, -0.08, dir.y));
-  col = vec3<f32>(1.0) - exp(-col * u.params.y);
-  return vec4<f32>(pow(col, vec3<f32>(1.0 / 2.2)), 1.0);
+  col = vec3<f32>(1.0) - exp(-max(col, vec3<f32>(0.0)) * max(u.params.y, 0.0));
+  return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
 }

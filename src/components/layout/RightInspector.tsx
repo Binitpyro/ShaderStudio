@@ -1,4 +1,6 @@
+import { useState } from "react"
 import { useLayoutStore } from "@/stores/layoutStore"
+import { useProjectStore } from "@/stores/projectStore"
 import { ParameterPanel } from "@/components/ParameterPanel"
 import { ErrorBoundary } from "@/components/common/ErrorBoundary"
 import { Panel, PanelHeader } from "@/components/ui"
@@ -9,6 +11,7 @@ import { TipIconButton } from "./ShortcutTip"
 export function RightInspector() {
   const isOpen = useLayoutStore((state) => state.isRightInspectorOpen)
   const toggleRightInspector = useLayoutStore((state) => state.toggleRightInspector)
+  const [resetCount, setResetCount] = useState(0)
 
   return (
     <aside
@@ -28,8 +31,17 @@ export function RightInspector() {
           }
         />
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <ErrorBoundary fallbackTitle="Parameter panel error">
-            <ParameterPanel />
+          <ErrorBoundary
+            fallbackTitle="Parameter panel error"
+            fallbackMessage="The inspector encountered an error while rendering parameters."
+            onReset={() => {
+              const project = useProjectStore.getState()
+              project.setSelectedNodeId(null)
+              project.setLastCompileError(null)
+              setResetCount((c) => c + 1)
+            }}
+          >
+            <ParameterPanel key={resetCount} />
           </ErrorBoundary>
         </div>
       </Panel>

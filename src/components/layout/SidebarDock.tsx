@@ -1,5 +1,6 @@
-import { lazy, Suspense, useRef } from "react"
+import { lazy, Suspense, useRef, useState } from "react"
 import { useLayoutStore, type ActivityTab } from "@/stores/layoutStore"
+import { useProjectStore } from "@/stores/projectStore"
 import { NodeGraphSidebar } from "@/components/sidebars/NodeGraphSidebar"
 import { ErrorBoundary } from "@/components/common/ErrorBoundary"
 
@@ -14,6 +15,7 @@ const AICopilotSidebar = lazy(() => import("@/components/sidebars/AICopilotSideb
 export function SidebarDock() {
   const activeTab = useLayoutStore((state) => state.activeActivityTab)
   const lastTab = useRef<ActivityTab | null>(null)
+  const [resetCount, setResetCount] = useState(0)
   if (activeTab) lastTab.current = activeTab
   const tab = activeTab ?? lastTab.current
 
@@ -28,8 +30,20 @@ export function SidebarDock() {
       data-testid="left-sidebar-dock"
       className="h-full w-full overflow-hidden bg-panel"
     >
-      <ErrorBoundary fallbackTitle="Sidebar error" fallbackMessage="The active sidebar view failed to load.">
-        <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-fg-subtle">Loading...</div>}>
+      <ErrorBoundary
+        fallbackTitle="Sidebar error"
+        fallbackMessage="The active sidebar view failed to load."
+        onReset={() => {
+          const project = useProjectStore.getState()
+          project.setSelectedNodeId(null)
+          project.setLastCompileError(null)
+          setResetCount((c) => c + 1)
+        }}
+      >
+        <Suspense
+          key={resetCount}
+          fallback={<div className="flex h-full items-center justify-center text-xs text-fg-subtle">Loading...</div>}
+        >
           {tab === "graph" && <NodeGraphSidebar />}
           {tab === "project" && <ProjectSidebar />}
           {tab === "templates" && <TemplatesSidebar />}

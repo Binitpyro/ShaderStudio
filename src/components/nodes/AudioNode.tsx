@@ -67,21 +67,22 @@ function AudioNodeComponent({ id, data, selected }: FlowNodeProps<AudioNodeData>
   // Synchronize playing state
   const handleTogglePlay = useCallback(async () => {
     const audioEngine = getAudioEngine() ?? (await loadAudioEngine())
-    const isPlaying = audioEngine.togglePlay()
+    const isPlaying = await audioEngine.togglePlay()
     setIsAudioPlaying(isPlaying)
   }, [setIsAudioPlaying])
 
   const handleSourceChange = async (newSource: AudioSourceType) => {
     const audioEngine = getAudioEngine() ?? (await loadAudioEngine())
-    if (newSource === "file" && !audioEngine.getContext()) {
+    if (newSource === "file" && !audioEngine.hasCustomAudioFile?.()) {
       fileInputRef.current?.click()
     }
     setSourceType(newSource)
     await audioEngine.setSourceType(newSource)
+    setSourceType(audioEngine.getSourceType())
     setIsAudioPlaying(audioEngine.getIsPlaying())
 
     const event = new CustomEvent("audioSourceChange", {
-      detail: { nodeId: id, sourceType: newSource },
+      detail: { nodeId: id, sourceType: audioEngine.getSourceType() },
       bubbles: true,
     })
     document.dispatchEvent(event)
@@ -97,6 +98,7 @@ function AudioNodeComponent({ id, data, selected }: FlowNodeProps<AudioNodeData>
         setIsAudioPlaying(audioEngine.getIsPlaying())
       }
     }
+    e.target.value = ""
   }
 
   const handleVolumeChange = (vol: number) => {
